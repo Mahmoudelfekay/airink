@@ -7,6 +7,7 @@ const $ = (s) => document.querySelector(s);
 const el = {
   cam: $('#cam'), hand: $('#hand'), canvas: $('#gl'), intro: $('#intro'), bar: $('#bar'),
   pill: $('#pill'), pillText: $('#pillText'), dot: $('#dot'), hint: $('#hint'), toast: $('#toast'),
+  prog: $('#prog'), progBar: $('#progBar'), progTxt: $('#progTxt'),
   caps: $('#caps'), boot: $('#boot'), bootText: $('#bootText'),
   startBtn: $('#startBtn'), touchBtn: $('#touchBtn'),
   swatches: $('#swatches'), sizeRange: $('#sizeRange'), depthRange: $('#depthRange'),
@@ -164,7 +165,7 @@ function finalizeStroke(s) {
 function endStroke() {
   if (S.cur) finalizeStroke(S.cur);
   S.drawing = false;
-  if (S.cur && S.cur.count === 0) removeStroke(S.cur);
+  if (S.cur && S.cur.count < 2) removeStroke(S.cur);   // نقطة واحدة مش خط
   S.cur = null;
   S.drawScore = 0;
 }
@@ -223,6 +224,8 @@ function startCamera() {
 /*  تتبع الإيد (MediaPipe)                                              */
 /* =================================================================== */
 let landmarker = null;
+let loadGen = 0;
+let trackerCreated = 0;
 let pumping = false;
 let lastVideoTime = -1;
 let detectErrors = 0;
@@ -250,13 +253,22 @@ let loadFrac = 0;
 function bump(w) {
   loadFrac = Math.max(loadFrac, w);
   const pct = Math.round(loadFrac * 100);
-  el.bootText.textContent = 'بحمّل تتبع الإيد… ' + pct + '% (أول مرة بس، بعد كده بيتخزن)';
+  const msg = 'بحمّل تتبع الإيد… ' + pct + '% (أول مرة بس، بعد كده بيتخزن)';
+  el.bootText.textContent = msg;
+  el.progBar.style.width = pct + '%';
+  el.progTxt.textContent = msg;
+}
+function showProg(on, txt) {
+  el.prog.classList.toggle('on', !!on);
+  if (on && txt) { el.progTxt.textContent = txt; }
+  if (!on) { el.progBar.style.width = '0%'; }
 }
 
-async function loadLandmarker(forceCPU) {
+async function loadLandmarker(forceCPU, gen) {
   try {
     await preload('./models/hand_landmarker.task', 'model', 0.35);
     await preload('./vendor/wasm/vision_wasm_internal.wasm', 'wasm', 0.95);
+    if (gen !== undefined && gen !== loadGen) return null;   // اتلغى أثناء التحميل
     const vision = await import('./vendor/vision_bundle.mjs');
     const fileset = await vision.FilesetResolver.forVisionTasks('./vendor/wasm');
     const mk = (delegate) => ({
@@ -269,10 +281,14 @@ async function loadLandmarker(forceCPU) {
     });
     if (!forceCPU) {
       try {
-        return await vision.HandLandmarker.createFromOptions(fileset, mk('GPU'));
+        const l = await vision.HandLandmarker.createFromOptions(fileset, mk('GPU'));
+        trackerCreated++;
+        return l;
       } catch (e1) { console.warn('GPU delegate failed, using CPU', e1); }
     }
-    return await vision.HandLandmarker.createFromOptions(fileset, mk('CPU'));
+    const l = await vision.HandLandmarker.createFromOptions(fileset, mk('CPU'));
+    trackerCreated++;
+    return l;
   } catch (err) {
     console.error('hand landmarker failed', err);
     return null;
@@ -526,20 +542,45 @@ function toast(msg, ms = 5000) {
 /*  بدء التشغيل                                                         */
 /* =================================================================== */
 function beginHand(camPromise) {
+  const gen = ++loadGen;
   el.boot.classList.add('on');
   el.bootText.textContent = 'بفتح الكاميرا…';
+  showProg(true, 'بفتح الكاميرا…');
   camPromise.then(async (ok) => {
+    if (gen !== loadGen) return;                       // اتلغى (خروج)
     if (!ok) {
       el.boot.classList.remove('on');
+      showProg(false);
       toast('مش قادر أفتح الكاميرا — فتحتلك وضع الرسم باللمس.', 6000);
       enterTouch(false);
       return;
     }
     setMode('hand');
-    el.bootText.textContent = 'بحمّل تتبع الإيد… أول مرة بس، بعد كده بيتخزن.';
-    const t0 = Date.now();
-    landmarker = await loadLandmarker();
     el.boot.classList.remove('on');
+    showProg(true, 'بحمّل تتبع الإيد…');
+
+    if (landmarker) {                                   // متتبع موجود بالفعل: نعيد استخدامه
+      pumping = true;
+      requestAnimationFrame(pump);
+      showProg(false);
+      updateStatus();
+      return;
+    }
+
+    const t0 = Date.now();
+    const made = await loadLandmarker(undefined, gen);
+    if (gen !== loadGen) {                              // خرج وهو بيحمّل: نتخلص من اللي اتعمل
+      if (made) { try { made.close && made.close(); } catch (_) {} }
+      showProg(false);
+      return;
+    }
+    if (!made) { showProg(false); return; }
+    if (landmarker) {                                    // متتبع قديم شغّال: نحتفظ بيه
+      try { made.close && made.close(); } catch (_) {}
+    } else {
+      landmarker = made;
+    }
+    showProg(false);
     if (!landmarker) {
       toast('تتبع الإيد مشتغلش على المتصفح ده — حوّلتك لوضع اللمس.', 7000);
       enterTouch(true);
@@ -576,6 +617,11 @@ el.touchBtn.addEventListener('click', async () => {
 const ptrs = new Map();
 let pinchStart = 0;
 let distStart = 0;
+let lastMid = null;
+function midOf(map) {
+  const a = [...map.values()];
+  return { x: (a[0].x + a[1].x) / 2, y: (a[0].y + a[1].y) / 2 };
+}
 
 function rayPoint(ndc, depth) {
   raycaster.setFromCamera(ndc, camera);
@@ -605,6 +651,7 @@ el.canvas.addEventListener('pointerdown', (e) => {
     if (S.drawing) endStroke();
     pinchStart = pinchDist();
     distStart = S.view.dist;
+    lastMid = midOf(ptrs);
     return;
   }
   if (S.mode === 'touch') {
@@ -621,7 +668,14 @@ el.canvas.addEventListener('pointermove', (e) => {
   const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
   ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
+  // إصبعين = لفّ + تكبير (في الوضعين)
   if (ptrs.size >= 2) {
+    const mid = midOf(ptrs);
+    if (lastMid) {
+      S.view.yaw -= (mid.x - lastMid.x) * 0.008;
+      S.view.pitch = Math.min(1.35, Math.max(-1.35, S.view.pitch - (mid.y - lastMid.y) * 0.008));
+    }
+    lastMid = mid;
     const d = pinchDist();
     if (pinchStart > 10) {
       const k = pinchStart / Math.max(10, d);
@@ -629,10 +683,16 @@ el.canvas.addEventListener('pointermove', (e) => {
     }
     return;
   }
+  lastMid = null;
 
-  S.view.yaw -= dx * 0.008;
-  S.view.pitch = Math.min(1.35, Math.max(-1.35, S.view.pitch - dy * 0.008));
+  if (S.mode === 'hand') {
+    // إصبع واحد في وضع الإيد = لفّ بس، الرسم بالإيد
+    S.view.yaw -= dx * 0.008;
+    S.view.pitch = Math.min(1.35, Math.max(-1.35, S.view.pitch - dy * 0.008));
+    return;
+  }
 
+  // وضع اللمس: إصبع واحد يرسم فقط، مافيش لفّ
   if (S.mode === 'touch' && S.drawing && S.cur) {
     camera.updateMatrixWorld(true);
     pushPoint(S.cur, camToModel(rayPoint(ndcFrom(e), S.touchDepth), new THREE.Vector3()));
@@ -642,7 +702,7 @@ el.canvas.addEventListener('pointermove', (e) => {
 function onUp(e) {
   if (S.mode === 'cad') { cadUp(e); return; }
   ptrs.delete(e.pointerId);
-  if (ptrs.size < 2) pinchStart = 0;
+  if (ptrs.size < 2) { pinchStart = 0; lastMid = null; }
   if (ptrs.size === 0 && S.drawing) endStroke();
 }
 el.canvas.addEventListener('pointerup', onUp, { passive: true });
@@ -712,22 +772,43 @@ function savePNG() {
 
 function saveOBJ() {
   if (!S.strokes.length) { toast('مفيش رسمة تتحفظ لسه — ارسم حاجة الأول.', 3000); return; }
-  let out = '# AirInk - hand-tracked 3D drawing\n# ' + new Date().toISOString() + '\n';
-  let n = 1;
+  const L = ['# AirInk - hand-tracked 3D drawing', '# ' + new Date().toISOString(), '# units: metres'];
+  let base = 1;
+  let meshes = 0, lines = 0;
   for (const s of S.strokes) {
-    const start = n;
-    for (let i = 0; i < s.count; i++) {
-      out += 'v ' + s.arr[i * 3].toFixed(4) + ' ' + s.arr[i * 3 + 1].toFixed(4) + ' ' + s.arr[i * 3 + 2].toFixed(4) + '\n';
-      n++;
+    if (s.tube) {
+      // الخط المكتمل بيتصدّر كمجسم (vertices + faces) مش كخط
+      const g = s.tube.geometry;
+      const pos = g.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        L.push('v ' + pos.getX(i).toFixed(5) + ' ' + pos.getY(i).toFixed(5) + ' ' + pos.getZ(i).toFixed(5));
+      }
+      const idx = g.index;
+      if (idx) {
+        for (let i = 0; i + 2 < idx.count; i += 3) {
+          L.push('f ' + (base + idx.getX(i)) + ' ' + (base + idx.getX(i + 1)) + ' ' + (base + idx.getX(i + 2)));
+        }
+      }
+      base += pos.count;
+      meshes++;
+    } else if (s.count >= 2) {
+      // خط لسه مفتوح (لسه ما اتقفلش): يطلع كـpolyline
+      const start = base;
+      for (let i = 0; i < s.count; i++) {
+        L.push('v ' + s.arr[i * 3].toFixed(5) + ' ' + s.arr[i * 3 + 1].toFixed(5) + ' ' + s.arr[i * 3 + 2].toFixed(5));
+        base++;
+      }
+      let line = 'l';
+      for (let i = 0; i < s.count; i++) {
+        line += ' ' + (start + i);
+        if ((i + 1) % 300 === 0) { L.push(line); line = 'l'; }
+      }
+      if (line !== 'l') L.push(line);
+      lines++;
     }
-    let line = 'l';
-    for (let i = 0; i < s.count; i++) {
-      line += ' ' + (start + i);
-      if ((i + 1) % 300 === 0) { out += line + '\n'; line = 'l'; }
-    }
-    if (line !== 'l') out += line + '\n';
   }
-  dl(URL.createObjectURL(new Blob([out], { type: 'text/plain' })), 'airink-' + stamp() + '.obj');
+  dl(URL.createObjectURL(new Blob([L.join('\n') + '\n'], { type: 'text/plain' })), 'airink-' + stamp() + '.obj');
+  if (meshes) toast('اتحفظ: ' + meshes + ' مجسم' + (lines ? ' و' + lines + ' خط' : '') + ' في ملف OBJ.', 2500);
 }
 
 /* =================================================================== */
@@ -770,6 +851,9 @@ el.lockBtn.addEventListener('click', () => {
   toast(S.depthLock ? 'العمق مقفول — الرسمة هتطلع على نفس المستوى.' : 'العمق اتحرر — قرّب وبعّد إيدك عشان ترسم في العمق.', 3000);
 });
 el.bExit.addEventListener('click', () => {
+  loadGen++;                       // يلغي أي تحميل شغّال
+  showProg(false);
+  el.boot.classList.remove('on');
   if (S.drawing) endStroke();
   clearHandOverlay();
   setMode('intro');
@@ -825,6 +909,9 @@ window.__airink = {
   S,
   processLandmarks: (lms) => processHand({ landmarks: [lms] }),
   stopPump: () => { pumping = false; },
+  trackerCount: () => trackerCreated,
+  hasTracker: () => !!landmarker,
+  loadGen: () => loadGen,
   hasLandmarker: () => !!landmarker,
   endStroke, clearAll, savePNG, saveOBJ,
 };
@@ -924,17 +1011,24 @@ async function loadStepBuffer(buf, label) {
       cadGroup.add(mesh);
       tris += (m.index && m.index.array ? m.index.array.length : pos.length / 3) / 3;
     }
-    cadGroup.scale.setScalar(unit.mm / 1000);   // STEP units -> metres, 1:1
+    // اتأكدنا بالقياس (occt-import-js 0.0.23): المكاتب بترجّع إحداثيات الملف زي ما هي،
+    // من غير ما تحوّل وحدة الملف. المثال: نفس المكعب 1000 وحدة في ملف مم وملف بوصة
+    // وملف متر بيرجع 1000 في التلاتة، و{linearUnit:'inch'} بيرجع 1000/25.4 بس.
+    // يعني التحويل لوحدة الملف لازم يتعمل هنا، وإلا ملف بوصة يطلع 25.4 مرة أصغر.
+    cadGroup.scale.setScalar(1);
+    cadGroup.updateMatrixWorld(true);
+    const rawBox = new THREE.Box3().setFromObject(cadGroup);
+    cadGroup.scale.setScalar(unit.mm / 1000);   // وحدة الملف -> متر (1:1)
     cadGroup.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(cadGroup);
     if (box.isEmpty()) { el.cadStatus.textContent = 'الملف مفيش فيه مجسم أقدر أعرضه.'; return; }
     const size = box.getSize(new THREE.Vector3());
     const mm = (v) => (v * 1000);
-    cadModel = { box, unit, size };
+    cadModel = { box, rawBox, unit, size };
     el.dims.innerHTML =
       '<b>' + mm(size.x).toFixed(1) + ' × ' + mm(size.y).toFixed(1) + ' × ' + mm(size.z).toFixed(1) + ' مم</b>'
-      + '<br><span class="u">الوحدة في الملف: ' + unit.name
-      + (unit.mm === 1 ? '' : ' (×' + unit.mm + ' للتحويل لمليمتر)')
+      + '<br><span class="u">وحدة الملف: ' + unit.name
+      + (unit.mm === 1 ? ' — مفيش تحويل مطلوب' : ' (×' + unit.mm + ' للتحويل لمليمتر)')
       + ' · ' + Math.round(tris).toLocaleString('en-US') + ' مثلث</span>';
     el.dims.classList.add('on');
     document.body.dataset.cadloaded = '1';
@@ -1025,4 +1119,13 @@ function cadUp(e) {
 
 window.addEventListener('resize', () => { if (S.mode === 'cad') resizeCadCam(); });
 
-window.__cad = { cadScene, cadCam, cadGroup, cadView, loadStepBuffer, get cadModel() { return cadModel; } };
+window.__cad = {
+  cadScene, cadCam, cadGroup, cadView, loadStepBuffer,
+  get cadModel() { return cadModel; },
+  rawSize: () => {
+    if (!cadModel) return null;
+    const r = cadModel.rawBox.getSize(new THREE.Vector3());
+    const m = cadModel.box.getSize(new THREE.Vector3());
+    return { raw: [r.x, r.y, r.z], metres: [m.x, m.y, m.z], mm: [m.x * 1000, m.y * 1000, m.z * 1000], unit: cadModel.unit };
+  },
+};
