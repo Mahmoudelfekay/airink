@@ -94,6 +94,20 @@
     flex-direction:column;gap:2px;font-weight:600}
   .actions button .ic{font-size:15px;line-height:1}
   #bExit{background:rgba(255,107,107,.16);border-color:rgba(255,107,107,.4);color:#ffc9c9}
+
+  /* شاشة ملفات STEP */
+  #cad{position:absolute;inset:0;overflow-y:auto;pointer-events:auto;display:none;
+    align-items:flex-start;justify-content:center;
+    padding:calc(env(safe-area-inset-top,0px) + 22px) 16px calc(env(safe-area-inset-bottom,0px) + 22px);
+    background:radial-gradient(120% 90% at 50% 0%,#132030 0%,#080c11 62%)}
+  body[data-mode="cad"] #cad{display:flex}
+  body[data-mode="cad"] #bar{display:none}
+  body[data-mode="cad"] #hint{display:block}
+  #dims{display:none;gap:8px;flex-wrap:wrap;font-size:13px;color:#bfe9d8;
+    background:rgba(57,224,166,.1);border:1px solid rgba(57,224,166,.35);border-radius:12px;padding:10px 12px;line-height:1.6}
+  #dims.on{display:block}
+  #dims b{color:#fff;font-variant-numeric:tabular-nums}
+  #dims .u{color:#8fb8a8;font-size:11.5px}
 </style>
 </head>
 <body data-mode="intro">
@@ -121,6 +135,7 @@
       <div id="boot"><span class="spin"></span><span id="bootText">بحمّل تتبع الإيد…</span></div>
       <button id="startBtn">ابدأ الرسم</button>
       <button id="touchBtn" class="alt">ارسم باللمس <small>(لو تتبع الإيد مش شغّال)</small></button>
+      <button id="cadBtn" class="alt">افتح ملف STEP <small>(CAD بمقاسه الحقيقي)</small></button>
       <ul class="tips">
         <li>ارسم بصباعك السبابة في الهوا. افتح كفك أو شيل إيدك بره الكادر عشان توقف الرسمة.</li>
         <li>قرّب إيدك أو بعّدها من الكاميرا، والخط بيطلع قدام وورا — كده الرسمة بتطلع مجسم 3D مش خط مسطح.</li>
@@ -130,6 +145,27 @@
       <p class="fine">
         كل حاجة بتشتغل جوه المتصفح على تليفونك: الفيديو مش بيترفع ولا بيتبعت لأي سيرفر،
         ومفيش تسجيل ولا حساب ولا فلوس.
+      </p>
+    </div>
+  </div>
+
+  <div id="cad">
+    <div class="card">
+      <h1>ملف <span>STEP</span> بمقاسه</h1>
+      <p class="lead">
+        ارفع ملف CAD ‎(.step / .stp)‎، والموقع يقراه جوه المتصفح ويوريك المقاسات
+        الحقيقية بالمليمتر. الملف مش بيترفع لأي سيرفر.
+      </p>
+      <div id="dims"></div>
+      <label for="stepFile" id="pickLbl" style="display:flex;align-items:center;justify-content:center;gap:8px;min-height:52px;border-radius:14px;background:var(--accent);color:#06120d;font-weight:700;cursor:pointer">اختار ملف STEP</label>
+      <input id="stepFile" type="file" accept=".step,.stp,.STEP,.STP,model/step" style="display:none">
+      <button id="sampleBtn" class="alt">جرّب مكعب ١٠×١٠ مم</button>
+      <button id="cadArBtn" class="alt" style="display:none">حطّه قدامك بالـAR</button>
+      <div id="cadStatus" style="font-size:12.5px;color:#9fb2c2;line-height:1.7"></div>
+      <button id="cadBack" class="alt">رجوع</button>
+      <p class="fine">
+        المقاسات بتتحسب من صندوق الملف (bounding box) بعد ما نقرا وحدة القياس من جوه الملف.
+        لو الملف مش بالمليمتر، بنحوّل ونقول الوحدة اللي لقيناها.
       </p>
     </div>
   </div>
@@ -154,6 +190,7 @@
   </div>
 </div>
 
+<script src="./vendor/occt/occt-import-js.js"></script>
 <script type="module" src="./app.js"></script>
 </body>
 </html>

@@ -13,6 +13,8 @@ const el = {
   touchDepth: $('#touchDepth'),
   undoBtn: $('#undoBtn'), clearBtn: $('#clearBtn'), centerBtn: $('#centerBtn'),
   pngBtn: $('#pngBtn'), objBtn: $('#objBtn'), bExit: $('#bExit'),
+  cadBtn: $('#cadBtn'), cadScreen: $('#cad'), stepFile: $('#stepFile'), dims: $('#dims'),
+  cadStatus: $('#cadStatus'), sampleBtn: $('#sampleBtn'), cadArBtn: $('#cadArBtn'), cadBack: $('#cadBack'),
 };
 
 const COLORS = ['#39e0a6', '#4cc9f0', '#ffd166', '#ff6b6b', '#c77dff', '#ffffff'];
@@ -413,6 +415,7 @@ function clearHandOverlay() { hctx.clearRect(0, 0, window.innerWidth, window.inn
 const HINT = {
   hand: 'ارسم بصباعك السبابة في الهوا — افتح كفك أو شيل إيدك عشان توقف.',
   touch: 'اسحب صباعك على الشاشة عشان ترسم، وبإصبعين عشان تلفّ الرسمة.',
+  cad: 'اسحب عشان تلفّ حوالين الموديل، وبإصبعين عشان تقرّب وتبعّد.',
 };
 
 let lastPill = '';
@@ -520,6 +523,7 @@ function pinchDist() {
 }
 
 el.canvas.addEventListener('pointerdown', (e) => {
+  if (S.mode === 'cad') { cadDown(e); return; }
   if (S.mode === 'intro') return;
   el.canvas.setPointerCapture?.(e.pointerId);
   ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -538,6 +542,7 @@ el.canvas.addEventListener('pointerdown', (e) => {
 }, { passive: true });
 
 el.canvas.addEventListener('pointermove', (e) => {
+  if (S.mode === 'cad') { cadMove(e); return; }
   if (!ptrs.has(e.pointerId)) return;
   const prev = ptrs.get(e.pointerId);
   const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
@@ -562,6 +567,7 @@ el.canvas.addEventListener('pointermove', (e) => {
 }, { passive: true });
 
 function onUp(e) {
+  if (S.mode === 'cad') { cadUp(e); return; }
   ptrs.delete(e.pointerId);
   if (ptrs.size < 2) pinchStart = 0;
   if (ptrs.size === 0 && S.drawing) endStroke();
@@ -571,6 +577,7 @@ el.canvas.addEventListener('pointercancel', onUp, { passive: true });
 el.canvas.addEventListener('pointerleave', onUp, { passive: true });
 
 window.addEventListener('wheel', (e) => {
+  if (S.mode === 'cad') { cadView.dist = Math.max(0.01, cadView.dist * (1 + Math.sign(e.deltaY) * 0.12)); updateCadCam(); return; }
   if (S.mode === 'intro') return;
   S.view.dist = Math.min(6, Math.max(-0.6, S.view.dist + Math.sign(e.deltaY) * 0.25));
 }, { passive: true });
@@ -586,6 +593,7 @@ function applyView() {
 }
 
 renderer.setAnimationLoop(() => {
+  if (S.mode === 'cad') { renderer.render(cadScene, cadCam); return; }
   applyView();
   renderer.render(scene, camera);
 });
@@ -740,3 +748,196 @@ window.__airink = {
   hasLandmarker: () => !!landmarker,
   endStroke, clearAll, savePNG, saveOBJ,
 };
+
+/* =================================================================== */
+/*  وضع STEP / CAD                                                     */
+/* =================================================================== */
+const cadScene = new THREE.Scene();
+cadScene.background = new THREE.Color('#0b1016');
+const cadCam = new THREE.PerspectiveCamera(45, 1, 0.0005, 200);
+const cadGroup = new THREE.Group();
+cadScene.add(cadGroup);
+cadScene.add(new THREE.HemisphereLight(0xffffff, 0x2b3a4a, 2.4));
+const cadDirL = new THREE.DirectionalLight(0xffffff, 2.2);
+cadDirL.position.set(0.7, 1.1, 0.9);
+cadScene.add(cadDirL);
+const cadGrid = new THREE.GridHelper(1, 20, 0x2f4356, 0x1a2431);
+cadScene.add(cadGrid);
+const cadView = { yaw: 0.7, pitch: 0.45, dist: 1, target: new THREE.Vector3() };
+let cadModel = null;      // { box, unit }
+let cadOcct = null;
+
+function updateCadCam() {
+  const { yaw, pitch, dist, target } = cadView;
+  cadCam.position.set(
+    target.x + dist * Math.cos(pitch) * Math.sin(yaw),
+    target.y + dist * Math.sin(pitch),
+    target.z + dist * Math.cos(pitch) * Math.cos(yaw),
+  );
+  cadCam.up.set(0, 1, 0);
+  cadCam.lookAt(target);
+  cadCam.updateMatrixWorld(true);
+}
+
+function resizeCadCam() {
+  cadCam.aspect = window.innerWidth / window.innerHeight;
+  cadCam.updateProjectionMatrix();
+}
+
+async function getOcct() {
+  if (cadOcct) return cadOcct;
+  if (typeof window.occtimportjs !== 'function') throw new Error('kernel-not-loaded');
+  cadOcct = await window.occtimportjs({ locateFile: (f) => './vendor/occt/' + f });
+  return cadOcct;
+}
+
+/* وحدة القياس من هيدر الـSTEP نفسه */
+function detectUnit(text) {
+  if (/CONVERSION_BASED_UNIT\s*\(\s*'INCH'/i.test(text)) return { mm: 25.4, name: 'بوصة' };
+  if (/CONVERSION_BASED_UNIT\s*\(\s*'FOOT'/i.test(text)) return { mm: 304.8, name: 'قدم' };
+  if (/SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\./i.test(text)) return { mm: 1, name: 'مليمتر' };
+  if (/SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\./i.test(text)) return { mm: 10, name: 'سنتيمتر' };
+  if (/SI_UNIT\s*\(\s*\$?\s*,\s*\.METRE\./i.test(text)) return { mm: 1000, name: 'متر' };
+  return { mm: 1, name: 'مليمتر (افتراضي)' };
+}
+
+function clearCad() {
+  for (const c of [...cadGroup.children]) {
+    cadGroup.remove(c);
+    if (c.geometry) c.geometry.dispose();
+    if (c.material) c.material.dispose();
+  }
+}
+
+async function loadStepBuffer(buf, label) {
+  el.cadStatus.textContent = 'بقرا الملف…';
+  el.dims.classList.remove('on');
+  try {
+    const text = new TextDecoder('utf-8').decode(buf.slice(0, Math.min(buf.byteLength, 400000)));
+    const unit = detectUnit(text);
+    const occt = await getOcct();
+    const res = occt.ReadStepFile(new Uint8Array(buf), null);
+    if (!res || !res.success || !res.meshes || !res.meshes.length) {
+      el.cadStatus.textContent = 'مقدرتش أقرا الملف ده. اتأكد إنه STEP سليم.';
+      return;
+    }
+    clearCad();
+    let tris = 0;
+    for (const m of res.meshes) {
+      const g = new THREE.BufferGeometry();
+      const pos = m.attributes && m.attributes.position && m.attributes.position.array;
+      if (!pos || pos.length < 9) continue;
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      if (m.index && m.index.array && m.index.array.length) {
+        g.setIndex(new THREE.Uint32BufferAttribute(m.index.array, 1));
+      }
+      g.computeVertexNormals();
+      const col = (m.color && m.color.length >= 3)
+        ? new THREE.Color(m.color[0], m.color[1], m.color[2])
+        : new THREE.Color('#8fd0ff');
+      const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+        color: col, metalness: 0.2, roughness: 0.55, side: THREE.DoubleSide,
+      }));
+      cadGroup.add(mesh);
+      tris += (m.index && m.index.array ? m.index.array.length : pos.length / 3) / 3;
+    }
+    cadGroup.scale.setScalar(unit.mm / 1000);   // STEP units -> metres, 1:1
+    cadGroup.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(cadGroup);
+    if (box.isEmpty()) { el.cadStatus.textContent = 'الملف مفيش فيه مجسم أقدر أعرضه.'; return; }
+    const size = box.getSize(new THREE.Vector3());
+    const mm = (v) => (v * 1000);
+    cadModel = { box, unit, size };
+    el.dims.innerHTML =
+      '<b>' + mm(size.x).toFixed(1) + ' × ' + mm(size.y).toFixed(1) + ' × ' + mm(size.z).toFixed(1) + ' مم</b>'
+      + '<br><span class="u">الوحدة في الملف: ' + unit.name
+      + (unit.mm === 1 ? '' : ' (×' + unit.mm + ' للتحويل لمليمتر)')
+      + ' · ' + Math.round(tris).toLocaleString('en-US') + ' مثلث</span>';
+    el.dims.classList.add('on');
+    el.cadStatus.textContent = 'تم — ' + label;
+    const c = box.getCenter(new THREE.Vector3());
+    cadView.target.copy(c);
+    cadView.dist = Math.max(0.005, size.length() * 1.6);
+    cadView.yaw = 0.7; cadView.pitch = 0.45;
+    cadGrid.scale.setScalar(Math.max(0.05, Math.max(size.x, size.z) * 3));
+    cadGrid.position.set(c.x, box.min.y - 0.0005, c.z);
+    updateCadCam();
+  } catch (e) {
+    console.error(e);
+    el.cadStatus.textContent = 'حصل خطأ وأنا بقرا الملف: ' + (e && e.message ? e.message : 'خطأ');
+  }
+}
+
+el.stepFile.addEventListener('change', async () => {
+  const f = el.stepFile.files && el.stepFile.files[0];
+  if (!f) return;
+  const buf = await f.arrayBuffer();
+  loadStepBuffer(buf, f.name + ' · ' + (f.size / 1024).toFixed(0) + ' كيلوبايت');
+});
+
+el.sampleBtn.addEventListener('click', async () => {
+  el.cadStatus.textContent = 'بجيب الملف التجريبي…';
+  try {
+    const r = await fetch('./models/samples/cube10.stp');
+    const buf = await r.arrayBuffer();
+    loadStepBuffer(buf, 'مكعب ١٠×١٠ مم تجريبي');
+  } catch (e) {
+    el.cadStatus.textContent = 'مش لاقي الملف التجريبي.';
+  }
+});
+
+function openCad() {
+  setMode('cad');
+  resizeCadCam();
+  updateCadCam();
+  if (!cadModel) el.cadStatus.textContent = 'اختار ملف STEP من جهازك، أو جرّب المكعب التجريبي.';
+}
+
+el.cadBtn.addEventListener('click', openCad);
+el.cadBack.addEventListener('click', () => setMode('intro'));
+
+/* لمس: لفّ حوالين الموديل */
+let cadDrag = null;
+const cadPtrs = new Map();
+
+function cadDown(e) {
+  el.canvas.setPointerCapture?.(e.pointerId);
+  cadPtrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (cadPtrs.size === 2) { cadDrag = { pinch: cadPinch() }; return; }
+  cadDrag = { x: e.clientX, y: e.clientY };
+}
+
+function cadPinch() {
+  const a = [...cadPtrs.values()];
+  return Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y);
+}
+
+function cadMove(e) {
+  if (!cadPtrs.has(e.pointerId)) return;
+  const prev = cadPtrs.get(e.pointerId);
+  const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+  cadPtrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (cadPtrs.size >= 2) {
+    const d = cadPinch();
+    if (cadDrag && cadDrag.pinch > 10) {
+      cadView.dist = Math.max(0.005, Math.min(50, cadView.dist * (cadDrag.pinch / Math.max(10, d))));
+      cadDrag.pinch = d;
+      updateCadCam();
+    }
+    return;
+  }
+  if (!cadDrag) return;
+  cadView.yaw -= dx * 0.008;
+  cadView.pitch = Math.min(1.45, Math.max(-1.45, cadView.pitch + dy * 0.008));
+  updateCadCam();
+}
+
+function cadUp(e) {
+  cadPtrs.delete(e.pointerId);
+  if (cadPtrs.size < 2) cadDrag = null;
+  if (cadPtrs.size === 0) cadDrag = null;
+}
+
+window.addEventListener('resize', () => { if (S.mode === 'cad') resizeCadCam(); });
+
+window.__cad = { cadScene, cadCam, cadGroup, cadView, loadStepBuffer, get cadModel() { return cadModel; } };
