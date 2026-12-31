@@ -14,7 +14,7 @@ const el = {
   undoBtn: $('#undoBtn'), clearBtn: $('#clearBtn'), centerBtn: $('#centerBtn'),
   pngBtn: $('#pngBtn'), objBtn: $('#objBtn'), bExit: $('#bExit'),
   cadBtn: $('#cadBtn'), cadScreen: $('#cad'), stepFile: $('#stepFile'), dims: $('#dims'),
-  cadStatus: $('#cadStatus'), sampleBtn: $('#sampleBtn'), cadArBtn: $('#cadArBtn'), cadBack: $('#cadBack'),
+  lockBtn: $('#lockBtn'), cadStatus: $('#cadStatus'), sampleBtn: $('#sampleBtn'), cadArBtn: $('#cadArBtn'), cadBack: $('#cadBack'),
 };
 
 const COLORS = ['#39e0a6', '#4cc9f0', '#ffd166', '#ff6b6b', '#c77dff', '#ffffff'];
@@ -33,6 +33,8 @@ const S = {
   drawScore: 0,
   lostFrames: 0,
   view: { yaw: 0, pitch: 0, dist: 0 },
+  depthLock: false,
+  depthHold: 1.1,
 };
 
 /* =================================================================== */
@@ -106,7 +108,7 @@ function makeStroke(color, size) {
   line.frustumCulled = false;
 
   ink.add(pts); ink.add(line);
-  const s = { arr, count: 0, pg, pa, lg, la, pts, line, last: null };
+  const s = { arr, count: 0, pg, pa, lg, la, pts, line, last: null, colorHex: color, size, tube: null };
   S.strokes.push(s);
   return s;
 }
@@ -140,7 +142,27 @@ function startStroke() {
   S.cur = makeStroke(S.color, S.size);
 }
 
+function finalizeStroke(s) {
+  if (!s || s.count < 2 || s.tube) return;
+  const pts = [];
+  for (let i = 0; i < s.count; i++) pts.push(new THREE.Vector3(s.arr[i * 3], s.arr[i * 3 + 1], s.arr[i * 3 + 2]));
+  const curve = new THREE.CatmullRomCurve3(pts);
+  const seg = Math.min(700, Math.max(10, s.count * 2));
+  const geo = new THREE.TubeGeometry(curve, seg, Math.max(0.0015, s.size * 0.5), 5, false);
+  const col = new THREE.Color(s.colorHex);
+  const mat = new THREE.MeshStandardMaterial({
+    color: col, emissive: col.clone().multiplyScalar(0.35), roughness: 0.45, metalness: 0.05,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  ink.add(mesh);
+  s.tube = mesh;
+  s.pts.visible = false;
+  s.line.visible = false;
+}
+
 function endStroke() {
+  if (S.cur) finalizeStroke(S.cur);
   S.drawing = false;
   if (S.cur && S.cur.count === 0) removeStroke(S.cur);
   S.cur = null;
@@ -149,6 +171,7 @@ function endStroke() {
 
 function removeStroke(s) {
   ink.remove(s.pts); ink.remove(s.line);
+  if (s.tube) { ink.remove(s.tube); s.tube.geometry.dispose(); s.tube.material.dispose(); s.tube = null; }
   s.pg.dispose(); s.lg.dispose();
   s.pts.material.dispose(); s.line.material.dispose();
   const i = S.strokes.indexOf(s);
@@ -180,7 +203,7 @@ function startCamera() {
     return Promise.resolve(false);
   }
   return navigator.mediaDevices.getUserMedia({
-    video: { facingMode: { ideal: 'user' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
     audio: false,
   }).then((stream) => {
     el.cam.srcObject = stream;
@@ -325,30 +348,68 @@ function readGesture(lms, g) {
   return { draw: point || pinch, stop: palm || fist, hs };
 }
 
-/* تنعيم */
+/* تنعيم: One Euro filter */
+class OneEuro {
+  constructor(minCutoff, beta, dCutoff) {
+    this.minCutoff = minCutoff; this.beta = beta; this.dCutoff = dCutoff || 1.0;
+    this.x = null; this.dx = 0; this.t = null;
+  }
+  static alpha(cutoff, dt) { const tau = 1 / (2 * Math.PI * cutoff); return 1 / (1 + tau / dt); }
+  filter(x, t) {
+    if (this.t === null || this.x === null) { this.t = t; this.x = x; return x; }
+    let dt = (t - this.t) / 1000;
+    if (!(dt > 0)) dt = 1 / 60;
+    if (dt > 0.5) dt = 0.5;
+    this.t = t;
+    const dx = (x - this.x) / dt;
+    this.dx = this.dx + OneEuro.alpha(this.dCutoff, dt) * (dx - this.dx);
+    const cutoff = this.minCutoff + this.beta * Math.abs(this.dx);
+    this.x = this.x + OneEuro.alpha(cutoff, dt) * (x - this.x);
+    return this.x;
+  }
+  reset() { this.t = null; this.x = null; this.dx = 0; }
+}
+const fx = new OneEuro(1.2, 2.2, 1.0);
+const fy = new OneEuro(1.2, 2.2, 1.0);
+const fz = new OneEuro(0.7, 3.0, 1.0);
 const smooth = { x: 0, y: 0, z: 1.2, ready: false };
 
 function processHand(res) {
   const lms = res && res.landmarks && res.landmarks[0];
-  if (!lms) { onHandLost(); return; }
+  const now = performance.now();
+  const score = (res && res.handednesses && res.handednesses[0] && res.handednesses[0][0])
+    ? res.handednesses[0][0].score : 1;
+  if (!lms || score < 0.55) { onHandLost(score); return; }
 
   const g = videoGeom();
   const ges = readGesture(lms, g);
 
   S.handSeen = true;
   S.lostFrames = 0;
+  S.lastScore = score;
 
   if (ges.draw) S.drawScore = Math.min(3, S.drawScore + 1);
   else if (ges.stop) S.drawScore = Math.max(-3, S.drawScore - 1);
 
   const tip = lmToNDC(lms[8], g);
-  const depth = Math.min(2.6, Math.max(0.3, (0.105 / Math.max(0.02, ges.hs)) * S.depthMult));
+  const rawDepth = Math.min(2.6, Math.max(0.3, (0.105 / Math.max(0.02, ges.hs)) * S.depthMult));
 
-  if (!smooth.ready) { smooth.x = tip.x; smooth.y = tip.y; smooth.z = depth; smooth.ready = true; }
-  else {
-    smooth.x += (tip.x - smooth.x) * 0.55;
-    smooth.y += (tip.y - smooth.y) * 0.55;
-    smooth.z += (depth - smooth.z) * 0.22;
+  if (!smooth.ready) {
+    smooth.x = tip.x; smooth.y = tip.y; smooth.z = rawDepth; smooth.ready = true;
+    fx.reset(); fy.reset(); fz.reset();
+    fx.filter(tip.x, now); fy.filter(tip.y, now); fz.filter(rawDepth, now);
+    S.depthHold = rawDepth;
+  } else {
+    smooth.x = fx.filter(tip.x, now);
+    smooth.y = fy.filter(tip.y, now);
+    const fdz = fz.filter(rawDepth, now);
+    if (S.depthLock) {
+      // مثبت: مايتحركش غير لو إيده اتحركت بجد
+      if (Math.abs(fdz - S.depthHold) > 0.14) S.depthHold += (fdz - S.depthHold) * 0.12;
+    } else {
+      if (Math.abs(fdz - S.depthHold) > 0.05) S.depthHold += (fdz - S.depthHold) * 0.35;
+    }
+    smooth.z = S.depthHold;
   }
 
   if (S.drawScore >= 2 && !S.drawing) startStroke();
@@ -357,18 +418,26 @@ function processHand(res) {
   if (S.drawing && S.cur) {
     raycaster.setFromCamera(new THREE.Vector2(smooth.x, smooth.y), camera);
     const pCam = raycaster.ray.origin.clone().addScaledVector(raycaster.ray.direction, smooth.z);
-    pushPoint(S.cur, camToModel(pCam, new THREE.Vector3()));
+    const p = camToModel(pCam, new THREE.Vector3());
+    // قفزة كبيرة = فقدان تتبع، مش حركة يد: اقفل الخط وما توصلوش
+    if (S.cur.last && S.cur.last.distanceTo(p) > 0.12) {
+      endStroke();
+      startStroke();
+    } else {
+      pushPoint(S.cur, p);
+    }
   }
 
   drawHandOverlay(lms, g, S.drawing);
   updateStatus();
 }
 
-function onHandLost() {
+function onHandLost(score) {
+  if (score !== undefined) S.lastScore = score;
   if (S.handSeen) { S.handSeen = false; }
   S.lostFrames++;
-  if (S.lostFrames > 6 && S.drawing) endStroke();
-  if (S.lostFrames > 6) S.drawScore = 0;
+  if (S.lostFrames > 4 && S.drawing) endStroke();
+  if (S.lostFrames > 4) S.drawScore = 0;
   if (S.lostFrames % 6 === 0) { clearHandOverlay(); updateStatus(); }
 }
 
@@ -413,7 +482,7 @@ function clearHandOverlay() { hctx.clearRect(0, 0, window.innerWidth, window.inn
 /*  الحالة على الشاشة                                                    */
 /* =================================================================== */
 const HINT = {
-  hand: 'ارسم بصباعك السبابة في الهوا — افتح كفك أو شيل إيدك عشان توقف.',
+  hand: 'ارسم بصباعك السبابة في الهوا — افتح كفك أو شيل إيدك عشان توقف. «العمق» يقفل مستوى الرسم.',
   touch: 'اسحب صباعك على الشاشة عشان ترسم، وبإصبعين عشان تلفّ الرسمة.',
   cad: 'اسحب عشان تلفّ حوالين الموديل، وبإصبعين عشان تقرّب وتبعّد.',
 };
@@ -425,7 +494,11 @@ function updateStatus() {
   if (S.mode === 'hand') {
     if (S.drawing) { txt = 'بترسم… افتح كفك عشان توقف'; live = true; }
     else if (S.handSeen) { txt = 'تتبع الإيد شغّال — ارسم بصباعك'; live = true; }
-    else if (landmarker) { txt = 'مش شايف إيدك — قرّبها للكاميرا'; }
+    else if (landmarker) {
+      txt = (S.lastScore && S.lastScore < 0.55)
+        ? 'إيدك مش واضحة — نور أقوى أو قرّبها'
+        : 'مش شايف إيدك — قرّبها للكاميرا';
+    }
     else { txt = 'بحمّل تتبع الإيد…'; }
   } else if (S.mode === 'touch') {
     txt = S.camOn ? 'وضع اللمس — ارسم بصباعك على الشاشة' : 'وضع اللمس — بدون كاميرا';
@@ -689,6 +762,13 @@ el.centerBtn.addEventListener('click', () => {
 });
 el.pngBtn.addEventListener('click', savePNG);
 el.objBtn.addEventListener('click', saveOBJ);
+el.lockBtn.addEventListener('click', () => {
+  S.depthLock = !S.depthLock;
+  if (S.depthLock) S.depthHold = smooth.ready ? smooth.z : S.depthHold;
+  el.lockBtn.classList.toggle('on', S.depthLock);
+  el.lockBtn.firstChild.textContent = S.depthLock ? '🔒' : '🔓';
+  toast(S.depthLock ? 'العمق مقفول — الرسمة هتطلع على نفس المستوى.' : 'العمق اتحرر — قرّب وبعّد إيدك عشان ترسم في العمق.', 3000);
+});
 el.bExit.addEventListener('click', () => {
   if (S.drawing) endStroke();
   clearHandOverlay();
