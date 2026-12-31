@@ -832,11 +832,14 @@ async function loadStepBuffer(buf, label) {
         g.setIndex(new THREE.Uint32BufferAttribute(m.index.array, 1));
       }
       g.computeVertexNormals();
-      const col = (m.color && m.color.length >= 3)
-        ? new THREE.Color(m.color[0], m.color[1], m.color[2])
-        : new THREE.Color('#8fd0ff');
+      const raw = (m.color && m.color.length >= 3) ? m.color : null;
+      const bright = raw ? Math.max(raw[0], raw[1], raw[2]) : 0;
+      const col = (raw && bright > 0.06)
+        ? new THREE.Color(raw[0], raw[1], raw[2])
+        : new THREE.Color('#9ad7ff');
       const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
-        color: col, metalness: 0.2, roughness: 0.55, side: THREE.DoubleSide,
+        color: col, emissive: col.clone().multiplyScalar(0.22),
+        metalness: 0.15, roughness: 0.55, side: THREE.DoubleSide,
       }));
       cadGroup.add(mesh);
       tris += (m.index && m.index.array ? m.index.array.length : pos.length / 3) / 3;
@@ -854,10 +857,12 @@ async function loadStepBuffer(buf, label) {
       + (unit.mm === 1 ? '' : ' (×' + unit.mm + ' للتحويل لمليمتر)')
       + ' · ' + Math.round(tris).toLocaleString('en-US') + ' مثلث</span>';
     el.dims.classList.add('on');
+    document.body.dataset.cadloaded = '1';
     el.cadStatus.textContent = 'تم — ' + label;
     const c = box.getCenter(new THREE.Vector3());
     cadView.target.copy(c);
-    cadView.dist = Math.max(0.005, size.length() * 1.6);
+    const fit = (size.length() * 0.5) / Math.tan(THREE.MathUtils.degToRad(cadCam.fov / 2));
+    cadView.dist = Math.max(0.005, fit / Math.max(0.35, Math.min(1, cadCam.aspect)) * 1.45);
     cadView.yaw = 0.7; cadView.pitch = 0.45;
     cadGrid.scale.setScalar(Math.max(0.05, Math.max(size.x, size.z) * 3));
     cadGrid.position.set(c.x, box.min.y - 0.0005, c.z);
@@ -890,7 +895,7 @@ function openCad() {
   setMode('cad');
   resizeCadCam();
   updateCadCam();
-  if (!cadModel) el.cadStatus.textContent = 'اختار ملف STEP من جهازك، أو جرّب المكعب التجريبي.';
+  if (!cadModel) { delete document.body.dataset.cadloaded; el.cadStatus.textContent = 'اختار ملف STEP من جهازك، أو جرّب المكعب التجريبي.'; }
 }
 
 el.cadBtn.addEventListener('click', openCad);
