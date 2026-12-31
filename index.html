@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>ارسم بإيدك في الهوا</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#080c11">
+<meta name="description" content="افتح الكاميرا وارسم مجسمات 3D بإيدك في الهوا. تتبع الإيد بيشتغل جوه المتصفح، والفيديو مش بيطلع من تليفونك.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23080c11'/%3E%3Cpath d='M20 44 C22 22, 30 44, 34 22 S46 40, 48 34' stroke='%2339e0a6' stroke-width='5' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='48' cy='34' r='4' fill='%23ffd166'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#080c11; --ink:#eaf2f8; --dim:#8fa2b3; --accent:#39e0a6;
+    --panel:rgba(9,14,20,.9); --line:rgba(255,255,255,.14);
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Kufi Arabic",Tahoma,sans-serif;
+    overscroll-behavior:none}
+  body{position:fixed;inset:0;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+  #stage{position:absolute;inset:0;overflow:hidden;background:var(--bg)}
+  #cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);
+    display:none;background:#000}
+  body[data-mode="hand"] #cam,body[data-mode="touch"] #cam.on{display:block}
+  #hand,#gl{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+  #gl{pointer-events:auto}
+
+  #overlay{position:absolute;inset:0;pointer-events:none;display:flex;flex-direction:column;
+    justify-content:space-between;
+    padding:calc(env(safe-area-inset-top,0px) + 10px) 10px calc(env(safe-area-inset-bottom,0px) + 10px)}
+  #top{display:flex;flex-direction:column;align-items:center;gap:6px}
+  #pill{background:var(--panel);border:1px solid var(--line);border-radius:999px;
+    padding:8px 14px;font-size:12.5px;line-height:1.25;color:var(--ink);max-width:94vw;
+    text-align:center;display:none;backdrop-filter:blur(8px);align-items:center;gap:8px}
+  body:not([data-mode="intro"]) #pill{display:inline-flex}
+  #dot{width:8px;height:8px;border-radius:50%;background:#5c6b78;flex:0 0 auto;
+    box-shadow:0 0 0 0 rgba(57,224,166,.6);transition:background .2s}
+  #dot.live{background:var(--accent);box-shadow:0 0 10px rgba(57,224,166,.9)}
+  #hint{font-size:12px;color:#d5e5f2;text-shadow:0 1px 4px rgba(0,0,0,.95);
+    text-align:center;max-width:92vw;display:none;line-height:1.6;font-weight:600}
+  body[data-mode="hand"] #hint,body[data-mode="touch"] #hint{display:block}
+  #toast{position:absolute;top:calc(env(safe-area-inset-top,0px) + 74px);left:50%;transform:translateX(-50%);
+    background:rgba(255,107,107,.95);color:#1b0d0d;font-size:13px;font-weight:700;
+    padding:9px 14px;border-radius:12px;opacity:0;transition:opacity .25s;pointer-events:none;
+    max-width:92vw;text-align:center;z-index:30;line-height:1.5}
+  #toast.on{opacity:1}
+
+  /* intro */
+  #intro{position:absolute;inset:0;overflow-y:auto;pointer-events:auto;
+    display:flex;align-items:flex-start;justify-content:center;
+    padding:calc(env(safe-area-inset-top,0px) + 22px) 16px calc(env(safe-area-inset-bottom,0px) + 22px);
+    background:radial-gradient(120% 90% at 50% 0%,#12212b 0%,#080c11 62%)}
+  body:not([data-mode="intro"]) #intro{display:none}
+  .card{width:100%;max-width:460px;display:flex;flex-direction:column;gap:12px}
+  h1{font-size:30px;line-height:1.25;margin:4px 0 0;font-weight:800;letter-spacing:-.5px}
+  h1 span{color:var(--accent)}
+  .lead{margin:0;font-size:15px;line-height:1.75;color:#c8d8e6}
+  .caps{display:flex;flex-wrap:wrap;gap:6px;margin:2px 0 2px}
+  .cap{font-size:11.5px;border:1px solid var(--line);border-radius:999px;padding:5px 10px;color:#b9cbda}
+  .cap.ok{border-color:rgba(57,224,166,.5);color:#9ff0d3}
+  .cap.no{border-color:rgba(255,255,255,.16);color:#7f8f9d}
+  button{font-family:inherit;font-size:15px;font-weight:700;color:#06120d;background:var(--accent);
+    border:0;border-radius:14px;padding:15px 16px;width:100%;cursor:pointer;
+    display:flex;align-items:center;justify-content:center;gap:8px;min-height:52px}
+  button.alt{background:rgba(255,255,255,.08);color:var(--ink);border:1px solid var(--line)}
+  button:disabled{opacity:.45}
+  button small{font-weight:500;opacity:.8;font-size:12px}
+  .tips{margin:4px 0 0;padding:0 18px 0 0;color:#a9bccb;font-size:13px;line-height:1.95}
+  .fine{font-size:11.5px;color:#7b8b99;margin:2px 0 0;line-height:1.7}
+  #boot{display:none;align-items:center;gap:10px;font-size:13px;color:#bcd0e0;
+    background:rgba(57,224,166,.08);border:1px solid rgba(57,224,166,.25);border-radius:12px;padding:11px 13px}
+  #boot.on{display:flex}
+  .spin{width:15px;height:15px;border-radius:50%;border:2px solid rgba(57,224,166,.3);
+    border-top-color:var(--accent);animation:sp .8s linear infinite;flex:0 0 auto}
+  @keyframes sp{to{transform:rotate(360deg)}}
+
+  /* toolbar */
+  #bar{pointer-events:none;display:none;flex-direction:column;gap:8px;align-items:center}
+  body[data-mode="hand"] #bar,body[data-mode="touch"] #bar{display:flex}
+  .panel{pointer-events:auto;background:var(--panel);border:1px solid var(--line);
+    border-radius:18px;padding:9px 10px;backdrop-filter:blur(10px);width:100%;max-width:460px}
+  .swatches{display:flex;gap:8px;justify-content:center;align-items:center}
+  .sw{width:34px;height:34px;border-radius:50%;border:2px solid rgba(255,255,255,.22);
+    padding:0;min-height:0;background:transparent}
+  .sw[aria-pressed="true"]{border-color:#fff;transform:scale(1.08)}
+  .sliders{display:flex;gap:12px;margin-top:9px}
+  .sliders label{flex:1;display:none;flex-direction:column;gap:3px;font-size:10.5px;color:#9fb2c2}
+  body[data-mode="hand"] .sliders label.hand{display:flex}
+  body[data-mode="touch"] .sliders label.touch{display:flex}
+  body[data-mode="hand"] .sliders label.sz,body[data-mode="touch"] .sliders label.sz{display:flex}
+  input[type=range]{width:100%;accent-color:var(--accent);height:22px;margin:0}
+  .actions{display:flex;gap:6px;margin-top:9px}
+  .actions button{flex:1;min-height:44px;font-size:11.5px;padding:8px 2px;border-radius:12px;
+    background:rgba(255,255,255,.09);color:var(--ink);border:1px solid var(--line);
+    flex-direction:column;gap:2px;font-weight:600}
+  .actions button .ic{font-size:15px;line-height:1}
+  #bExit{background:rgba(255,107,107,.16);border-color:rgba(255,107,107,.4);color:#ffc9c9}
+</style>
+</head>
+<body data-mode="intro">
+<div id="stage">
+  <video id="cam" playsinline muted autoplay></video>
+  <canvas id="hand"></canvas>
+  <canvas id="gl"></canvas>
+</div>
+
+<div id="overlay">
+  <div id="top">
+    <div id="pill"><span id="dot"></span><span id="pillText">—</span></div>
+    <div id="hint"></div>
+  </div>
+  <div id="toast"></div>
+
+  <div id="intro">
+    <div class="card">
+      <h1>ارسم بإيدك في <span>الهوا</span></h1>
+      <p class="lead">
+        الكاميرا بتشوف إيدك، وإنت بترسم في الفراغ بصباعك السبابة.
+        الخطوط بتفضل ثابتة في مكانها، وتقدر تلفّ حوالين الرسمة وتشوفها من كل ناحية.
+      </p>
+      <div class="caps" id="caps"></div>
+      <div id="boot"><span class="spin"></span><span id="bootText">بحمّل تتبع الإيد…</span></div>
+      <button id="startBtn">ابدأ الرسم</button>
+      <button id="touchBtn" class="alt">ارسم باللمس <small>(لو تتبع الإيد مش شغّال)</small></button>
+      <ul class="tips">
+        <li>ارسم بصباعك السبابة في الهوا. افتح كفك أو شيل إيدك بره الكادر عشان توقف الرسمة.</li>
+        <li>قرّب إيدك أو بعّدها من الكاميرا، والخط بيطلع قدام وورا — كده الرسمة بتطلع مجسم 3D مش خط مسطح.</li>
+        <li>اسحب بإصبعين على الشاشة عشان تلفّ الرسمة وتشوفها من كل ناحية.</li>
+        <li>في الآخر: احفظ صورة، أو ملف 3D ‎(.obj)‎ يفتح في أي برنامج موديلنج.</li>
+      </ul>
+      <p class="fine">
+        كل حاجة بتشتغل جوه المتصفح على تليفونك: الفيديو مش بيترفع ولا بيتبعت لأي سيرفر،
+        ومفيش تسجيل ولا حساب ولا فلوس.
+      </p>
+    </div>
+  </div>
+
+  <div id="bar">
+    <div class="panel">
+      <div class="swatches" id="swatches"></div>
+      <div class="sliders">
+        <label class="sz">حجم القلم <input id="sizeRange" type="range" min="4" max="60" value="20"></label>
+        <label class="hand">حساسية العمق <input id="depthRange" type="range" min="60" max="180" value="100"></label>
+        <label class="touch">البعد (متر) <input id="touchDepth" type="range" min="30" max="250" value="110"></label>
+      </div>
+      <div class="actions">
+        <button id="undoBtn"><span class="ic">↶</span>تراجع</button>
+        <button id="clearBtn"><span class="ic">🗑</span>مسح</button>
+        <button id="centerBtn"><span class="ic">⟲</span>توسيط</button>
+        <button id="pngBtn"><span class="ic">🖼</span>صورة</button>
+        <button id="objBtn"><span class="ic">📦</span>3D</button>
+        <button id="bExit"><span class="ic">✕</span>خروج</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

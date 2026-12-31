@@ -1,0 +1,742 @@
+import * as THREE from './three.module.min.js';
+
+/* =================================================================== */
+/*  عناصر الواجهة                                                       */
+/* =================================================================== */
+const $ = (s) => document.querySelector(s);
+const el = {
+  cam: $('#cam'), hand: $('#hand'), canvas: $('#gl'), intro: $('#intro'), bar: $('#bar'),
+  pill: $('#pill'), pillText: $('#pillText'), dot: $('#dot'), hint: $('#hint'), toast: $('#toast'),
+  caps: $('#caps'), boot: $('#boot'), bootText: $('#bootText'),
+  startBtn: $('#startBtn'), touchBtn: $('#touchBtn'),
+  swatches: $('#swatches'), sizeRange: $('#sizeRange'), depthRange: $('#depthRange'),
+  touchDepth: $('#touchDepth'),
+  undoBtn: $('#undoBtn'), clearBtn: $('#clearBtn'), centerBtn: $('#centerBtn'),
+  pngBtn: $('#pngBtn'), objBtn: $('#objBtn'), bExit: $('#bExit'),
+};
+
+const COLORS = ['#39e0a6', '#4cc9f0', '#ffd166', '#ff6b6b', '#c77dff', '#ffffff'];
+
+const S = {
+  mode: 'intro',          // intro | hand | touch
+  color: COLORS[0],
+  size: 0.02,             // metres
+  depthMult: 1.0,         // hand depth sensitivity
+  touchDepth: 1.1,        // metres, touch mode
+  strokes: [],
+  drawing: false,
+  cur: null,
+  camOn: false,
+  handSeen: false,
+  drawScore: 0,
+  lostFrames: 0,
+  view: { yaw: 0, pitch: 0, dist: 0 },
+};
+
+/* =================================================================== */
+/*  three.js                                                            */
+/* =================================================================== */
+const renderer = new THREE.WebGLRenderer({
+  canvas: el.canvas, alpha: true, antialias: true,
+  preserveDrawingBuffer: true, powerPreference: 'high-performance',
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight, false);
+
+const scene = new THREE.Scene();
+const PIVOT = new THREE.Vector3(0, 0.06, -1.15);
+const inkRoot = new THREE.Group();     // rotates for orbit
+inkRoot.position.copy(PIVOT);
+const ink = new THREE.Group();         // strokes live here, relative to PIVOT
+inkRoot.add(ink);
+scene.add(inkRoot);
+
+const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.02, 100);
+const raycaster = new THREE.Raycaster();
+const _q = new THREE.Quaternion();
+const _e = new THREE.Euler();
+const _v = new THREE.Vector3();
+
+function dotTexture() {
+  const s = 64;
+  const c = document.createElement('canvas');
+  c.width = c.height = s;
+  const g = c.getContext('2d');
+  const grd = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+  grd.addColorStop(0, 'rgba(255,255,255,1)');
+  grd.addColorStop(0.55, 'rgba(255,255,255,1)');
+  grd.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, s, s);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const DOT = dotTexture();
+
+/* =================================================================== */
+/*  الرسم                                                               */
+/* =================================================================== */
+const MAX_PTS = 4000;
+
+function makeStroke(color, size) {
+  const arr = new Float32Array(MAX_PTS * 3);
+
+  const pg = new THREE.BufferGeometry();
+  const pa = new THREE.BufferAttribute(arr, 3);
+  pa.setUsage(THREE.DynamicDrawUsage);
+  pg.setAttribute('position', pa);
+  pg.setDrawRange(0, 0);
+  const pm = new THREE.PointsMaterial({
+    color: new THREE.Color(color), size, map: DOT, sizeAttenuation: true,
+    transparent: true, alphaTest: 0.02, depthWrite: false,
+  });
+  const pts = new THREE.Points(pg, pm);
+  pts.frustumCulled = false;
+
+  const lg = new THREE.BufferGeometry();
+  const la = new THREE.BufferAttribute(arr, 3);
+  la.setUsage(THREE.DynamicDrawUsage);
+  lg.setAttribute('position', la);
+  lg.setDrawRange(0, 0);
+  const lm = new THREE.LineBasicMaterial({ color: new THREE.Color(color), transparent: true, opacity: 0.65 });
+  const line = new THREE.Line(lg, lm);
+  line.frustumCulled = false;
+
+  ink.add(pts); ink.add(line);
+  const s = { arr, count: 0, pg, pa, lg, la, pts, line, last: null };
+  S.strokes.push(s);
+  return s;
+}
+
+function writePoint(s, p) {
+  if (s.count >= MAX_PTS) return;
+  const i = s.count * 3;
+  s.arr[i] = p.x; s.arr[i + 1] = p.y; s.arr[i + 2] = p.z;
+  s.count++;
+  s.pg.setDrawRange(0, s.count); s.pa.needsUpdate = true;
+  s.lg.setDrawRange(0, s.count); s.la.needsUpdate = true;
+}
+
+function pushPoint(s, p) {
+  if (!s || s.count >= MAX_PTS) return;
+  if (s.last) {
+    const d = s.last.distanceTo(p);
+    if (d < 0.004) return;
+    if (d > 0.012) {
+      const n = Math.min(14, Math.max(2, Math.round(d / 0.012)));
+      for (let i = 1; i < n; i++) writePoint(s, _v.copy(s.last).lerp(p, i / n));
+    }
+  }
+  writePoint(s, p);
+  s.last = p.clone();
+}
+
+function startStroke() {
+  if (S.drawing) return;
+  S.drawing = true;
+  S.cur = makeStroke(S.color, S.size);
+}
+
+function endStroke() {
+  S.drawing = false;
+  if (S.cur && S.cur.count === 0) removeStroke(S.cur);
+  S.cur = null;
+  S.drawScore = 0;
+}
+
+function removeStroke(s) {
+  ink.remove(s.pts); ink.remove(s.line);
+  s.pg.dispose(); s.lg.dispose();
+  s.pts.material.dispose(); s.line.material.dispose();
+  const i = S.strokes.indexOf(s);
+  if (i >= 0) S.strokes.splice(i, 1);
+}
+
+function undo() {
+  if (S.drawing) endStroke();
+  const s = S.strokes[S.strokes.length - 1];
+  if (s) removeStroke(s);
+}
+
+function clearAll() {
+  if (S.drawing) endStroke();
+  while (S.strokes.length) removeStroke(S.strokes[S.strokes.length - 1]);
+}
+
+/* نقطة من إحداثيات الشاشة (كاميرا فضاء) → إحداثيات مخزّنة */
+function camToModel(pCam, out) {
+  _q.copy(inkRoot.quaternion).invert();
+  return out.copy(pCam).sub(PIVOT).applyQuaternion(_q);
+}
+
+/* =================================================================== */
+/*  الكاميرا                                                            */
+/* =================================================================== */
+function startCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return Promise.resolve(false);
+  }
+  return navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: 'user' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false,
+  }).then((stream) => {
+    el.cam.srcObject = stream;
+    el.cam.classList.add('on');
+    const p = el.cam.play();
+    if (p && p.catch) p.catch(() => {});
+    S.camOn = true;
+    return true;
+  }).catch((err) => {
+    console.warn('camera', err);
+    S.camOn = false;
+    return false;
+  });
+}
+
+/* =================================================================== */
+/*  تتبع الإيد (MediaPipe)                                              */
+/* =================================================================== */
+let landmarker = null;
+let pumping = false;
+let lastVideoTime = -1;
+let detectErrors = 0;
+let usingCPU = false;
+
+async function preload(url, label, weight) {
+  try {
+    const res = await fetch(url, { cache: 'force-cache' });
+    if (!res.ok) return;
+    const total = Number(res.headers.get('content-length') || 0);
+    if (!res.body || !total) { await res.arrayBuffer(); bump(weight); return; }
+    const reader = res.body.getReader();
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      got += value.length;
+      bump(weight * (got / total));
+    }
+    bump(weight);
+  } catch (e) { /* هنجرب برضه */ }
+}
+
+let loadFrac = 0;
+function bump(w) {
+  loadFrac = Math.max(loadFrac, w);
+  const pct = Math.round(loadFrac * 100);
+  el.bootText.textContent = 'بحمّل تتبع الإيد… ' + pct + '% (أول مرة بس، بعد كده بيتخزن)';
+}
+
+async function loadLandmarker(forceCPU) {
+  try {
+    await preload('./models/hand_landmarker.task', 'model', 0.35);
+    await preload('./vendor/wasm/vision_wasm_internal.wasm', 'wasm', 0.95);
+    const vision = await import('./vendor/vision_bundle.mjs');
+    const fileset = await vision.FilesetResolver.forVisionTasks('./vendor/wasm');
+    const mk = (delegate) => ({
+      baseOptions: { modelAssetPath: './models/hand_landmarker.task', delegate },
+      runningMode: 'VIDEO',
+      numHands: 1,
+      minHandDetectionConfidence: 0.5,
+      minHandPresenceConfidence: 0.5,
+      minTrackingConfidence: 0.5,
+    });
+    if (!forceCPU) {
+      try {
+        return await vision.HandLandmarker.createFromOptions(fileset, mk('GPU'));
+      } catch (e1) { console.warn('GPU delegate failed, using CPU', e1); }
+    }
+    return await vision.HandLandmarker.createFromOptions(fileset, mk('CPU'));
+  } catch (err) {
+    console.error('hand landmarker failed', err);
+    return null;
+  }
+}
+
+function pump() {
+  if (!pumping) return;
+  const v = el.cam;
+  if (S.mode === 'hand' && landmarker && v.readyState >= 2 && v.currentTime !== lastVideoTime) {
+    lastVideoTime = v.currentTime;
+    let res = null;
+    try {
+      res = landmarker.detectForVideo(v, performance.now());
+      detectErrors = 0;
+    } catch (e) {
+      detectErrors++;
+      if (detectErrors === 8 && !usingCPU) {
+        usingCPU = true;
+        try { landmarker.close && landmarker.close(); } catch (_) {}
+        landmarker = null;
+        loadLandmarker(true).then((l) => { landmarker = l; });
+      }
+    }
+    if (res) processHand(res);
+  }
+  requestAnimationFrame(pump);
+}
+
+/* خريطة الفيديو (cover + معكوس) → إحداثيات NDC */
+const HAND_CONNECTIONS = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+];
+
+function videoGeom() {
+  const vw = el.cam.videoWidth || 4, vh = el.cam.videoHeight || 3;
+  const w = window.innerWidth, h = window.innerHeight;
+  const scale = Math.max(w / vw, h / vh);
+  const dw = vw * scale, dh = vh * scale;
+  return { w, h, dw, dh, ox: (w - dw) / 2, oy: (h - dh) / 2, ar: vw / vh };
+}
+
+function lmToScreen(lm, g) {
+  const px = g.ox + lm.x * g.dw;
+  const py = g.oy + lm.y * g.dh;
+  return { x: g.w - px, y: py };     // الشاشة معكوسة (سيلفي)
+}
+
+function lmToNDC(lm, g) {
+  const p = lmToScreen(lm, g);
+  return { x: (p.x / g.w) * 2 - 1, y: 1 - (p.y / g.h) * 2 };
+}
+
+function handSpan(lms, g) {
+  const dx = (lms[9].x - lms[0].x) * g.ar;
+  const dy = lms[9].y - lms[0].y;
+  return Math.hypot(dx, dy);
+}
+
+function readGesture(lms, g) {
+  const hs = handSpan(lms, g);
+  const d = (a, b) => Math.hypot((lms[a].x - lms[b].x) * g.ar, lms[a].y - lms[b].y);
+  const ext = (tip, pip) => d(tip, 0) > d(pip, 0) * 1.07;
+  const idx = ext(8, 6), mid = ext(12, 10), ring = ext(16, 14), pnk = ext(20, 18);
+  const pinch = d(4, 8) < hs * 0.45;
+  const point = idx && !mid && !ring && !pnk;
+  const palm = idx && mid && ring && pnk;
+  const fist = !idx && !mid && !ring && !pnk;
+  return { draw: point || pinch, stop: palm || fist, hs };
+}
+
+/* تنعيم */
+const smooth = { x: 0, y: 0, z: 1.2, ready: false };
+
+function processHand(res) {
+  const lms = res && res.landmarks && res.landmarks[0];
+  if (!lms) { onHandLost(); return; }
+
+  const g = videoGeom();
+  const ges = readGesture(lms, g);
+
+  S.handSeen = true;
+  S.lostFrames = 0;
+
+  if (ges.draw) S.drawScore = Math.min(3, S.drawScore + 1);
+  else if (ges.stop) S.drawScore = Math.max(-3, S.drawScore - 1);
+
+  const tip = lmToNDC(lms[8], g);
+  const depth = Math.min(2.6, Math.max(0.3, (0.105 / Math.max(0.02, ges.hs)) * S.depthMult));
+
+  if (!smooth.ready) { smooth.x = tip.x; smooth.y = tip.y; smooth.z = depth; smooth.ready = true; }
+  else {
+    smooth.x += (tip.x - smooth.x) * 0.55;
+    smooth.y += (tip.y - smooth.y) * 0.55;
+    smooth.z += (depth - smooth.z) * 0.22;
+  }
+
+  if (S.drawScore >= 2 && !S.drawing) startStroke();
+  if (S.drawScore <= -2 && S.drawing) endStroke();
+
+  if (S.drawing && S.cur) {
+    raycaster.setFromCamera(new THREE.Vector2(smooth.x, smooth.y), camera);
+    const pCam = raycaster.ray.origin.clone().addScaledVector(raycaster.ray.direction, smooth.z);
+    pushPoint(S.cur, camToModel(pCam, new THREE.Vector3()));
+  }
+
+  drawHandOverlay(lms, g, S.drawing);
+  updateStatus();
+}
+
+function onHandLost() {
+  if (S.handSeen) { S.handSeen = false; }
+  S.lostFrames++;
+  if (S.lostFrames > 6 && S.drawing) endStroke();
+  if (S.lostFrames > 6) S.drawScore = 0;
+  if (S.lostFrames % 6 === 0) { clearHandOverlay(); updateStatus(); }
+}
+
+/* رسم هيكل الإيد على الكانفس الشفاف */
+const hctx = el.hand.getContext('2d');
+
+function sizeHandCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  el.hand.width = Math.round(window.innerWidth * dpr);
+  el.hand.height = Math.round(window.innerHeight * dpr);
+  hctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function drawHandOverlay(lms, g, drawing) {
+  hctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+  const col = drawing ? '#39e0a6' : 'rgba(255,255,255,.72)';
+  hctx.strokeStyle = col;
+  hctx.lineWidth = drawing ? 2.6 : 2;
+  hctx.lineCap = 'round';
+  hctx.beginPath();
+  for (const [a, b] of HAND_CONNECTIONS) {
+    const p1 = lmToScreen(lms[a], g), p2 = lmToScreen(lms[b], g);
+    hctx.moveTo(p1.x, p1.y); hctx.lineTo(p2.x, p2.y);
+  }
+  hctx.stroke();
+  hctx.fillStyle = col;
+  for (let i = 0; i < lms.length; i++) {
+    const p = lmToScreen(lms[i], g);
+    const r = (i === 8) ? 5 : 2.4;
+    hctx.beginPath(); hctx.arc(p.x, p.y, r, 0, Math.PI * 2); hctx.fill();
+  }
+  if (drawing) {
+    const p = lmToScreen(lms[8], g);
+    hctx.beginPath(); hctx.arc(p.x, p.y, 11, 0, Math.PI * 2);
+    hctx.strokeStyle = 'rgba(57,224,166,.65)'; hctx.lineWidth = 2; hctx.stroke();
+  }
+}
+
+function clearHandOverlay() { hctx.clearRect(0, 0, window.innerWidth, window.innerHeight); }
+
+/* =================================================================== */
+/*  الحالة على الشاشة                                                    */
+/* =================================================================== */
+const HINT = {
+  hand: 'ارسم بصباعك السبابة في الهوا — افتح كفك أو شيل إيدك عشان توقف.',
+  touch: 'اسحب صباعك على الشاشة عشان ترسم، وبإصبعين عشان تلفّ الرسمة.',
+};
+
+let lastPill = '';
+function updateStatus() {
+  let txt = '';
+  let live = false;
+  if (S.mode === 'hand') {
+    if (S.drawing) { txt = 'بترسم… افتح كفك عشان توقف'; live = true; }
+    else if (S.handSeen) { txt = 'تتبع الإيد شغّال — ارسم بصباعك'; live = true; }
+    else if (landmarker) { txt = 'مش شايف إيدك — قرّبها للكاميرا'; }
+    else { txt = 'بحمّل تتبع الإيد…'; }
+  } else if (S.mode === 'touch') {
+    txt = S.camOn ? 'وضع اللمس — ارسم بصباعك على الشاشة' : 'وضع اللمس — بدون كاميرا';
+  }
+  if (txt !== lastPill) { el.pillText.textContent = txt; lastPill = txt; }
+  el.dot.classList.toggle('live', live);
+}
+
+function setMode(m) {
+  S.mode = m;
+  document.body.dataset.mode = m;
+  el.hint.textContent = HINT[m] || '';
+  lastPill = '';
+  updateStatus();
+}
+
+function toast(msg, ms = 5000) {
+  el.toast.textContent = msg;
+  el.toast.classList.add('on');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.toast.classList.remove('on'), ms);
+}
+
+/* =================================================================== */
+/*  بدء التشغيل                                                         */
+/* =================================================================== */
+function beginHand(camPromise) {
+  el.boot.classList.add('on');
+  el.bootText.textContent = 'بفتح الكاميرا…';
+  camPromise.then(async (ok) => {
+    if (!ok) {
+      el.boot.classList.remove('on');
+      toast('مش قادر أفتح الكاميرا — فتحتلك وضع الرسم باللمس.', 6000);
+      enterTouch(false);
+      return;
+    }
+    setMode('hand');
+    el.bootText.textContent = 'بحمّل تتبع الإيد… أول مرة بس، بعد كده بيتخزن.';
+    const t0 = Date.now();
+    landmarker = await loadLandmarker();
+    el.boot.classList.remove('on');
+    if (!landmarker) {
+      toast('تتبع الإيد مشتغلش على المتصفح ده — حوّلتك لوضع اللمس.', 7000);
+      enterTouch(true);
+      return;
+    }
+    pumping = true;
+    requestAnimationFrame(pump);
+    updateStatus();
+    if (Date.now() - t0 > 1200) toast('تمام، تتبع الإيد جاهز. ارفع صباعك السبابة وابدأ.', 3500);
+  });
+}
+
+function enterTouch(withCamera) {
+  if (!withCamera) { /* الكاميرا مش شغالة */ }
+  setMode('touch');
+  S.drawScore = 0;
+  clearHandOverlay();
+}
+
+el.startBtn.addEventListener('click', () => {
+  const p = startCamera();          // لازم يتنادى جوه الـgesture
+  beginHand(p);
+});
+
+el.touchBtn.addEventListener('click', async () => {
+  const p = startCamera();
+  const ok = await p;
+  enterTouch(ok);
+});
+
+/* =================================================================== */
+/*  اللمس: لفّ / رسم                                                     */
+/* =================================================================== */
+const ptrs = new Map();
+let pinchStart = 0;
+let distStart = 0;
+
+function rayPoint(ndc, depth) {
+  raycaster.setFromCamera(ndc, camera);
+  return raycaster.ray.origin.clone().addScaledVector(raycaster.ray.direction, depth);
+}
+
+function ndcFrom(e) {
+  const r = el.canvas.getBoundingClientRect();
+  return new THREE.Vector2(
+    ((e.clientX - r.left) / r.width) * 2 - 1,
+    -((e.clientY - r.top) / r.height) * 2 + 1,
+  );
+}
+
+function pinchDist() {
+  const a = [...ptrs.values()];
+  return Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y);
+}
+
+el.canvas.addEventListener('pointerdown', (e) => {
+  if (S.mode === 'intro') return;
+  el.canvas.setPointerCapture?.(e.pointerId);
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+  if (ptrs.size === 2) {
+    if (S.drawing) endStroke();
+    pinchStart = pinchDist();
+    distStart = S.view.dist;
+    return;
+  }
+  if (S.mode === 'touch') {
+    startStroke();
+    camera.updateMatrixWorld(true);
+    pushPoint(S.cur, camToModel(rayPoint(ndcFrom(e), S.touchDepth), new THREE.Vector3()));
+  }
+}, { passive: true });
+
+el.canvas.addEventListener('pointermove', (e) => {
+  if (!ptrs.has(e.pointerId)) return;
+  const prev = ptrs.get(e.pointerId);
+  const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+  if (ptrs.size >= 2) {
+    const d = pinchDist();
+    if (pinchStart > 10) {
+      const k = pinchStart / Math.max(10, d);
+      S.view.dist = Math.min(6, Math.max(-0.6, distStart + (k - 1) * 1.6));
+    }
+    return;
+  }
+
+  S.view.yaw -= dx * 0.008;
+  S.view.pitch = Math.min(1.35, Math.max(-1.35, S.view.pitch - dy * 0.008));
+
+  if (S.mode === 'touch' && S.drawing && S.cur) {
+    camera.updateMatrixWorld(true);
+    pushPoint(S.cur, camToModel(rayPoint(ndcFrom(e), S.touchDepth), new THREE.Vector3()));
+  }
+}, { passive: true });
+
+function onUp(e) {
+  ptrs.delete(e.pointerId);
+  if (ptrs.size < 2) pinchStart = 0;
+  if (ptrs.size === 0 && S.drawing) endStroke();
+}
+el.canvas.addEventListener('pointerup', onUp, { passive: true });
+el.canvas.addEventListener('pointercancel', onUp, { passive: true });
+el.canvas.addEventListener('pointerleave', onUp, { passive: true });
+
+window.addEventListener('wheel', (e) => {
+  if (S.mode === 'intro') return;
+  S.view.dist = Math.min(6, Math.max(-0.6, S.view.dist + Math.sign(e.deltaY) * 0.25));
+}, { passive: true });
+
+/* =================================================================== */
+/*  الحلقة                                                              */
+/* =================================================================== */
+function applyView() {
+  _e.set(S.view.pitch, S.view.yaw, 0, 'YXZ');
+  inkRoot.quaternion.setFromEuler(_e);
+  camera.position.set(0, 0, S.view.dist);
+  camera.updateMatrixWorld(true);
+}
+
+renderer.setAnimationLoop(() => {
+  applyView();
+  renderer.render(scene, camera);
+});
+
+/* =================================================================== */
+/*  الحفظ                                                               */
+/* =================================================================== */
+function stamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
+function dl(url, name) {
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.rel = 'noopener';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 15000);
+}
+
+function drawCoverMirrored(ctx, video, w, h) {
+  const vw = video.videoWidth || w, vh = video.videoHeight || h;
+  const scale = Math.max(w / vw, h / vh);
+  const dw = vw * scale, dh = vh * scale;
+  ctx.save();
+  ctx.translate(w, 0);
+  ctx.scale(-1, 1);
+  ctx.drawImage(video, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  ctx.restore();
+}
+
+function savePNG() {
+  const w = el.canvas.width, h = el.canvas.height;
+  const out = document.createElement('canvas');
+  out.width = w; out.height = h;
+  const ctx = out.getContext('2d');
+  if (S.camOn && el.cam.readyState >= 2) drawCoverMirrored(ctx, el.cam, w, h);
+  else { ctx.fillStyle = '#080c11'; ctx.fillRect(0, 0, w, h); }
+  renderer.render(scene, camera);
+  ctx.drawImage(el.canvas, 0, 0, w, h);
+  out.toBlob((b) => { if (b) dl(URL.createObjectURL(b), 'airink-' + stamp() + '.png'); }, 'image/png');
+}
+
+function saveOBJ() {
+  if (!S.strokes.length) { toast('مفيش رسمة تتحفظ لسه — ارسم حاجة الأول.', 3000); return; }
+  let out = '# AirInk - hand-tracked 3D drawing\n# ' + new Date().toISOString() + '\n';
+  let n = 1;
+  for (const s of S.strokes) {
+    const start = n;
+    for (let i = 0; i < s.count; i++) {
+      out += 'v ' + s.arr[i * 3].toFixed(4) + ' ' + s.arr[i * 3 + 1].toFixed(4) + ' ' + s.arr[i * 3 + 2].toFixed(4) + '\n';
+      n++;
+    }
+    let line = 'l';
+    for (let i = 0; i < s.count; i++) {
+      line += ' ' + (start + i);
+      if ((i + 1) % 300 === 0) { out += line + '\n'; line = 'l'; }
+    }
+    if (line !== 'l') out += line + '\n';
+  }
+  dl(URL.createObjectURL(new Blob([out], { type: 'text/plain' })), 'airink-' + stamp() + '.obj');
+}
+
+/* =================================================================== */
+/*  أزرار                                                               */
+/* =================================================================== */
+COLORS.forEach((c, i) => {
+  const b = document.createElement('button');
+  b.className = 'sw';
+  b.style.background = c;
+  b.setAttribute('aria-label', 'لون ' + (i + 1));
+  b.setAttribute('aria-pressed', i === 0 ? 'true' : 'false');
+  b.addEventListener('click', () => {
+    S.color = c;
+    [...el.swatches.children].forEach((x) => x.setAttribute('aria-pressed', 'false'));
+    b.setAttribute('aria-pressed', 'true');
+  });
+  el.swatches.appendChild(b);
+});
+
+el.sizeRange.addEventListener('input', () => { S.size = Number(el.sizeRange.value) / 1000; });
+el.depthRange.addEventListener('input', () => { S.depthMult = Number(el.depthRange.value) / 100; });
+el.touchDepth.addEventListener('input', () => { S.touchDepth = Number(el.touchDepth.value) / 100; });
+
+el.undoBtn.addEventListener('click', undo);
+el.clearBtn.addEventListener('click', () => {
+  if (!S.strokes.length) return;
+  clearAll();
+  toast('اتمسحت.', 1600);
+});
+el.centerBtn.addEventListener('click', () => {
+  S.view.yaw = 0; S.view.pitch = 0; S.view.dist = 0;
+});
+el.pngBtn.addEventListener('click', savePNG);
+el.objBtn.addEventListener('click', saveOBJ);
+el.bExit.addEventListener('click', () => {
+  if (S.drawing) endStroke();
+  clearHandOverlay();
+  setMode('intro');
+  pumping = false;
+  if (el.cam.srcObject) {
+    el.cam.srcObject.getTracks().forEach((t) => t.stop());
+    el.cam.srcObject = null;
+  }
+  S.camOn = false;
+  el.cam.classList.remove('on');
+});
+
+/* =================================================================== */
+/*  قدرات المتصفح                                                       */
+/* =================================================================== */
+function showCaps() {
+  const caps = [];
+  const hasCam = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  caps.push(hasCam ? { t: 'كاميرا: متاحة ✓', ok: true } : { t: 'كاميرا: مش متاحة', ok: false });
+  const wasm = typeof WebAssembly !== 'undefined';
+  caps.push(wasm ? { t: 'تتبع الإيد: WebAssembly ✓', ok: true } : { t: 'تتبع الإيد: غير مدعوم', ok: false });
+  const secure = window.isSecureContext;
+  caps.push(secure ? { t: 'اتصال آمن ✓', ok: true } : { t: 'محتاج HTTPS', ok: false });
+
+  el.caps.innerHTML = '';
+  caps.forEach((c) => {
+    const d = document.createElement('span');
+    d.className = 'cap ' + (c.ok ? 'ok' : 'no');
+    d.textContent = c.t;
+    el.caps.appendChild(d);
+  });
+  if (!hasCam) el.startBtn.disabled = true;
+}
+
+/* =================================================================== */
+/*  المقاس                                                              */
+/* =================================================================== */
+function onResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  sizeHandCanvas();
+}
+window.addEventListener('resize', onResize);
+window.addEventListener('orientationchange', () => setTimeout(onResize, 300));
+
+sizeHandCanvas();
+showCaps();
+applyView();
+
+/* خطاف تشخيص بسيط (مش مستخدم في الاستخدام العادي) */
+window.__airink = {
+  S,
+  processLandmarks: (lms) => processHand({ landmarks: [lms] }),
+  stopPump: () => { pumping = false; },
+  hasLandmarker: () => !!landmarker,
+  endStroke, clearAll, savePNG, saveOBJ,
+};
