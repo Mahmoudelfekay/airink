@@ -119,6 +119,19 @@
   body[data-cadloaded="1"] #pickLbl,body[data-cadloaded="1"] #sampleBtn{min-height:40px;font-size:13px;padding:8px}
   body[data-cadloaded="1"] #cadStatus{font-size:11.5px}
 
+  /* شريط الـAR */
+  #arBar{position:absolute;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 14px);transform:translateX(-50%);
+    display:none;gap:6px;pointer-events:auto;z-index:20}
+  body[data-mode="ar"] #arBar{display:flex}
+  body[data-mode="ar"] #pill{display:inline-flex}
+  #arBar button{width:auto;min-height:44px;font-size:12.5px;padding:8px 14px;border-radius:12px;
+    background:rgba(9,14,20,.92);color:#eaf2f8;border:1px solid var(--line);font-weight:700}
+  #arBar button.on{background:rgba(57,224,166,.24);border-color:rgba(57,224,166,.6);color:#b9ffe6}
+  #arMsg{position:absolute;left:50%;top:calc(env(safe-area-inset-top,0px) + 96px);transform:translateX(-50%);
+    display:none;background:rgba(9,14,20,.92);border:1px solid rgba(57,224,166,.4);border-radius:14px;
+    padding:10px 14px;font-size:14px;color:#dff3ff;pointer-events:none;z-index:21;text-align:center;line-height:1.6}
+  body[data-mode="ar"] #arMsg.on{display:block}
+
   /* شاشة الأشكال */
   #shapes{position:absolute;inset:0;overflow-y:auto;pointer-events:auto;display:none;
     align-items:flex-start;justify-content:center;
@@ -165,6 +178,12 @@
     <div id="hint"></div>
   </div>
   <div id="toast"></div>
+  <div id="arBar">
+    <button id="arMeasure">قياس</button>
+    <button id="arClear">مسح القياس</button>
+    <button id="arExit">خروج من AR</button>
+  </div>
+  <div id="arMsg"></div>
 
   <div id="intro">
     <div class="card">
@@ -236,6 +255,7 @@
       <button id="sampleBtn" class="alt">جرّب مكعب ١٠×١٠ مم</button>
       <button id="cadArBtn" class="alt" style="display:none">حطّه قدامك بالـAR</button>
       <div id="cadStatus" style="font-size:12.5px;color:#9fb2c2;line-height:1.7"></div>
+      <div id="arNote" style="display:none;font-size:11.5px;color:#ffcf8b;line-height:1.7"></div>
       <button id="cadBack" class="alt">رجوع</button>
       <p class="fine">
         المقاسات بتتحسب من صندوق الملف (bounding box) بعد ما نقرا وحدة القياس من جوه الملف.

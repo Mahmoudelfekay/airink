@@ -20,6 +20,8 @@ const el = {
   shapeInfo: $('#shapeInfo'), addShape: $('#addShape'), dropShape: $('#dropShape'),
   undoShape: $('#undoShape'), clearShapes: $('#clearShapes'), objShapes: $('#objShapes'),
   shapeStatus: $('#shapeStatus'), shapesBack: $('#shapesBack'), editDims: $('#editDims'),
+  cadArBtn: $('#cadArBtn'), arNote: $('#arNote'), arBar: $('#arBar'), arMsg: $('#arMsg'),
+  arMeasure: $('#arMeasure'), arClear: $('#arClear'), arExit: $('#arExit'),
   cadBtn: $('#cadBtn'), cadScreen: $('#cad'), stepFile: $('#stepFile'), dims: $('#dims'),
   lockBtn: $('#lockBtn'), cadStatus: $('#cadStatus'), sampleBtn: $('#sampleBtn'), cadArBtn: $('#cadArBtn'), cadBack: $('#cadBack'),
 };
@@ -542,6 +544,9 @@ function updateStatus() {
         : 'مش شايف إيدك — قرّبها للكاميرا';
     }
     else { txt = 'بحمّل تتبع الإيد…'; }
+  } else if (S.mode === 'ar') {
+    txt = ar.measuring ? 'قياس: دوس على نقطتين' : (ar.placed ? 'الموديل متحط — دوس تنقله' : 'دوس على سطح عشان تحط الموديل');
+    live = !!ar.pose;
   } else if (S.mode === 'shapes') {
     if (S.held) { txt = S.handSeen ? 'الشكل في إيدك — حرّكه وبعدين ثبّته' : 'الشكل متحرر — استنى ما الإيد تبان'; live = S.handSeen; }
     else if (S.shapes.length) { txt = S.shapes.length + ' شكل ثابت — «حطّ الشكل» يضيف واحد جديد'; live = true; }
@@ -755,7 +760,8 @@ function applyView() {
   camera.updateMatrixWorld(true);
 }
 
-renderer.setAnimationLoop(() => {
+renderer.setAnimationLoop((t, frame) => {
+  if (ar.session) { arFrame(frame); renderer.render(arScene, camera); return; }
   if (S.mode === 'cad') { renderer.render(cadScene, cadCam); return; }
   applyView();
   renderer.render(scene, camera);
@@ -1080,6 +1086,198 @@ el.editDims.addEventListener('click', () => {
 });
 
 syncDimLabels();
+
+
+
+/* =================================================================== */
+/*  AR: تحط الموديل على سطح حقيقي بمقاس 1:1 + أداة قياس                  */
+/* =================================================================== */
+const arScene = new THREE.Scene();
+arScene.add(new THREE.HemisphereLight(0xffffff, 0x2b3a4a, 2.6));
+const arSun = new THREE.DirectionalLight(0xffffff, 2.0);
+arSun.position.set(0.6, 1, 0.8);
+arScene.add(arSun);
+
+const arRoot = new THREE.Group();          // الموديل بعد وضعه
+arScene.add(arRoot);
+
+const arReticle = new THREE.Mesh(
+  new THREE.RingGeometry(0.04, 0.055, 32).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0x39e0a6, transparent: true, opacity: 0.9, side: THREE.DoubleSide }),
+);
+arReticle.visible = false;
+arScene.add(arReticle);
+
+const arMarks = [];
+let arLine = null;
+const ar = { session: null, hit: null, viewer: null, space: null, pose: null, measuring: false, placed: false };
+
+let arSupported = false;
+async function checkAR() {
+  try {
+    arSupported = !!(navigator.xr && await navigator.xr.isSessionSupported('immersive-ar'));
+  } catch (_) { arSupported = false; }
+  if (arSupported) {
+    el.cadArBtn.style.display = 'flex';
+    el.arNote.style.display = 'none';
+  } else {
+    el.cadArBtn.style.display = 'none';
+    el.arNote.style.display = 'block';
+    el.arNote.textContent = 'الـAR مش مدعوم على المتصفح ده. الآيفون (Safari) ماعندهوش WebXR، '
+      + 'فاللي متاح هنا هو العرض بمقاسه بالمليمتر على الشاشة، مش وضعه في المكان الحقيقي. '
+      + 'على أندرويد (Chrome) الـAR بيشتغل.';
+  }
+}
+
+function arMsg(txt) { el.arMsg.textContent = txt; el.arMsg.classList.add('on'); }
+
+function arFrame(frame) {
+  if (!frame || !ar.hit) return;
+  let hits = [];
+  try { hits = frame.getHitTestResults(ar.hit); } catch (_) { hits = []; }
+  if (hits.length) {
+    const pose = hits[0].getPose(ar.space);
+    if (pose) {
+      ar.pose = pose;
+      const m = new THREE.Matrix4().fromArray(pose.transform.matrix);
+      m.decompose(arReticle.position, arReticle.quaternion, arReticle.scale);
+      arReticle.visible = true;
+      return;
+    }
+  }
+  ar.pose = null;
+  arReticle.visible = false;
+}
+
+function arPoint() {
+  const t = ar.pose.transform;
+  return {
+    p: new THREE.Vector3(t.position.x, t.position.y, t.position.z),
+    q: new THREE.Quaternion(t.orientation.x, t.orientation.y, t.orientation.z, t.orientation.w),
+  };
+}
+
+function arAddMark(p) {
+  const dot = new THREE.Mesh(
+    new THREE.SphereGeometry(0.007, 16, 12),
+    new THREE.MeshBasicMaterial({ color: 0xffd166 }),
+  );
+  dot.position.copy(p);
+  arScene.add(dot);
+  arMarks.push(dot);
+  if (arMarks.length === 2) {
+    const a = arMarks[0].position, b = arMarks[1].position;
+    if (arLine) { arScene.remove(arLine); arLine.geometry.dispose(); }
+    arLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([a, b]),
+      new THREE.LineBasicMaterial({ color: 0xffd166 }),
+    );
+    arScene.add(arLine);
+    const d = a.distanceTo(b);
+    arMsg('المسافة: ' + (d * 1000).toFixed(1) + ' مم  (' + d.toFixed(3) + ' م)');
+  } else {
+    arMsg('أول نقطة اتسجلت. دوس على النقطة التانية.');
+  }
+}
+
+function arClearMarks() {
+  while (arMarks.length) {
+    const m = arMarks.pop();
+    arScene.remove(m); m.geometry.dispose(); m.material.dispose();
+  }
+  if (arLine) { arScene.remove(arLine); arLine.geometry.dispose(); arLine = null; }
+  arMsg(ar.measuring ? 'القياس اتمسح. دوس على أول نقطة.' : '');
+}
+
+function onARSelect() {
+  if (!ar.pose) { arMsg('مش شايف سطح — حرّك الموبايل ببطء على الأرض أو الترابيزة.'); return; }
+  const { p, q } = arPoint();
+  if (ar.measuring) { arAddMark(p); return; }
+  arRoot.position.copy(p);
+  arRoot.quaternion.copy(q);
+  if (cadModel) {
+    // الموديل يقف على السطح: نرفعه بمقدار أدنى نقطة فيه
+    const lift = new THREE.Vector3(0, -cadModel.box.min.y, 0).applyQuaternion(q);
+    arRoot.position.add(lift);
+  }
+  arRoot.visible = true;
+  ar.placed = true;
+  const sz = cadModel ? cadModel.box.getSize(new THREE.Vector3()) : null;
+  arMsg(sz
+    ? ('الموديل اتحط بمقاس 1:1 — ' + (sz.x * 1000).toFixed(1) + ' × ' + (sz.y * 1000).toFixed(1) + ' × ' + (sz.z * 1000).toFixed(1) + ' مم')
+    : 'الموديل اتحط.');
+}
+
+async function enterAR() {
+  if (!arSupported) { arMsg('الـAR مش مدعوم على المتصفح ده.'); return; }
+  if (!cadModel) { el.cadStatus.textContent = 'ارفع ملف STEP الأول، وبعدين حطّه في المكان.'; return; }
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['hit-test'],
+      optionalFeatures: ['dom-overlay', 'local-floor', 'anchors'],
+      domOverlay: { root: document.getElementById('overlay') },
+    });
+    renderer.xr.setReferenceSpaceType('local');
+    await renderer.xr.setSession(session);
+    ar.session = session;
+    ar.space = renderer.xr.getReferenceSpace();
+    ar.viewer = await session.requestReferenceSpace('viewer');
+    ar.hit = await session.requestHitTestSource({ space: ar.viewer });
+
+    cadScene.remove(cadGroup);
+    arRoot.add(cadGroup);
+    cadGroup.position.set(0, 0, 0);
+    cadGroup.quaternion.identity();
+    arRoot.visible = false;
+    ar.placed = false;
+    ar.measuring = false;
+    el.arMeasure.classList.remove('on');
+
+    session.addEventListener('select', onARSelect);
+    session.addEventListener('end', onAREnd);
+    setMode('ar');
+    updateStatus();
+    arMsg('وجّه الموبايل على سطح، وبعدين دوس عشان تحط الموديل.');
+  } catch (e) {
+    console.error('AR failed', e);
+    arMsg('مش قادر أفتح AR: ' + (e && e.message ? e.message : 'خطأ'));
+  }
+}
+
+function onAREnd() {
+  ar.session = null;
+  ar.hit = null;
+  ar.space = null;
+  ar.pose = null;
+  arReticle.visible = false;
+  arClearMarks();
+  arRoot.remove(cadGroup);
+  cadScene.add(cadGroup);
+  arRoot.visible = true;
+  el.arMsg.classList.remove('on');
+  setMode('cad');
+  updateCadCam();
+}
+
+el.cadArBtn.addEventListener('click', enterAR);
+el.arExit.addEventListener('click', () => { if (ar.session) ar.session.end().catch(() => {}); });
+el.arMeasure.addEventListener('click', () => {
+  ar.measuring = !ar.measuring;
+  el.arMeasure.classList.toggle('on', ar.measuring);
+  if (!ar.measuring) arClearMarks();
+  arMsg(ar.measuring ? 'دوس على أول نقطة تقيسها.' : 'رجعنا لوضع التحطيط.');
+});
+el.arClear.addEventListener('click', arClearMarks);
+
+// نخفي زر الـAR لحد ما نتأكد إن المتصفح بيدعمه
+el.cadArBtn.style.display = 'none';
+if (navigator.xr) checkAR();
+else {
+  el.arNote.style.display = 'block';
+  el.arNote.textContent = 'الـAR مش مدعوم على المتصفح ده. الآيفون (Safari) ماعندهوش WebXR، '
+    + 'فاللي متاح هنا هو العرض بمقاسه بالمليمتر على الشاشة، مش وضعه في المكان الحقيقي. '
+    + 'على أندرويد (Chrome) الـAR بيشتغل.';
+}
 
 window.__airink = {
   S,
