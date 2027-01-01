@@ -14,6 +14,12 @@ const el = {
   touchDepth: $('#touchDepth'),
   undoBtn: $('#undoBtn'), clearBtn: $('#clearBtn'), centerBtn: $('#centerBtn'),
   pngBtn: $('#pngBtn'), objBtn: $('#objBtn'), bExit: $('#bExit'),
+  shapesBtn: $('#shapesBtn'), shapesScreen: $('#shapes'), kindRow: $('#kindRow'),
+  dimX: $('#dimX'), dimY: $('#dimY'), dimZ: $('#dimZ'), valX: $('#valX'), valY: $('#valY'), valZ: $('#valZ'),
+  lblX: $('#lblX'), lblY: $('#lblY'), lblZ: $('#lblZ'),
+  shapeInfo: $('#shapeInfo'), addShape: $('#addShape'), dropShape: $('#dropShape'),
+  undoShape: $('#undoShape'), clearShapes: $('#clearShapes'), objShapes: $('#objShapes'),
+  shapeStatus: $('#shapeStatus'), shapesBack: $('#shapesBack'), editDims: $('#editDims'),
   cadBtn: $('#cadBtn'), cadScreen: $('#cad'), stepFile: $('#stepFile'), dims: $('#dims'),
   lockBtn: $('#lockBtn'), cadStatus: $('#cadStatus'), sampleBtn: $('#sampleBtn'), cadArBtn: $('#cadArBtn'), cadBack: $('#cadBack'),
 };
@@ -36,6 +42,10 @@ const S = {
   view: { yaw: 0, pitch: 0, dist: 0 },
   depthLock: false,
   depthHold: 1.1,
+  shapes: [],
+  shapeKind: 'cube',
+  dims: { x: 100, y: 100, z: 100 },
+  held: null,
 };
 
 /* =================================================================== */
@@ -428,6 +438,21 @@ function processHand(res) {
     smooth.z = S.depthHold;
   }
 
+  if (S.mode === 'shapes') {
+    // في وضع الأشكال اليد بتحرّك الشكل، مش بترسم
+    raycaster.setFromCamera(new THREE.Vector2(smooth.x, smooth.y), camera);
+    const hp = raycaster.ray.origin.clone().addScaledVector(raycaster.ray.direction, smooth.z);
+    S.lastHand = hp.clone();
+    if (S.held) {
+      S.held.mesh.position.copy(camToModel(hp, new THREE.Vector3()));
+      if (S.held.edges) S.held.edges.position.copy(S.held.mesh.position);
+      updateShapeInfo();
+    }
+    drawHandOverlay(lms, g, true);
+    updateStatus();
+    return;
+  }
+
   if (S.drawScore >= 2 && !S.drawing) startStroke();
   if (S.drawScore <= -2 && S.drawing) endStroke();
 
@@ -501,6 +526,7 @@ const HINT = {
   hand: 'ارسم بصباعك السبابة في الهوا — افتح كفك أو شيل إيدك عشان توقف. «العمق» يقفل مستوى الرسم.',
   touch: 'اسحب صباعك على الشاشة عشان ترسم، وبإصبعين عشان تلفّ الرسمة.',
   cad: 'اسحب عشان تلفّ حوالين الموديل، وبإصبعين عشان تقرّب وتبعّد.',
+  shapes: 'حرّك إيدك والشكل بيتحرك معاها — «ثبّت» يسيب الشكل في مكانه.',
 };
 
 let lastPill = '';
@@ -516,6 +542,10 @@ function updateStatus() {
         : 'مش شايف إيدك — قرّبها للكاميرا';
     }
     else { txt = 'بحمّل تتبع الإيد…'; }
+  } else if (S.mode === 'shapes') {
+    if (S.held) { txt = S.handSeen ? 'الشكل في إيدك — حرّكه وبعدين ثبّته' : 'الشكل متحرر — استنى ما الإيد تبان'; live = S.handSeen; }
+    else if (S.shapes.length) { txt = S.shapes.length + ' شكل ثابت — «حطّ الشكل» يضيف واحد جديد'; live = true; }
+    else { txt = 'اختار شكل واضغط «حطّ الشكل»'; }
   } else if (S.mode === 'touch') {
     txt = S.camOn ? 'وضع اللمس — ارسم بصباعك على الشاشة' : 'وضع اللمس — بدون كاميرا';
   }
@@ -771,7 +801,7 @@ function savePNG() {
 }
 
 function saveOBJ() {
-  if (!S.strokes.length) { toast('مفيش رسمة تتحفظ لسه — ارسم حاجة الأول.', 3000); return; }
+  if (!S.strokes.length && !S.shapes.length) { toast('مفيش حاجة تتحفظ لسه.', 3000); return; }
   const L = ['# AirInk - hand-tracked 3D drawing', '# ' + new Date().toISOString(), '# units: metres'];
   let base = 1;
   let meshes = 0, lines = 0;
@@ -806,6 +836,22 @@ function saveOBJ() {
       if (line !== 'l') L.push(line);
       lines++;
     }
+  }
+  for (const it of S.shapes) {
+    const g = it.mesh.geometry;
+    const pos = g.attributes.position;
+    const off = it.mesh.position;
+    for (let i = 0; i < pos.count; i++) {
+      L.push('v ' + (pos.getX(i) + off.x).toFixed(5) + ' ' + (pos.getY(i) + off.y).toFixed(5) + ' ' + (pos.getZ(i) + off.z).toFixed(5));
+    }
+    const idx = g.index;
+    if (idx) {
+      for (let i = 0; i + 2 < idx.count; i += 3) {
+        L.push('f ' + (base + idx.getX(i)) + ' ' + (base + idx.getX(i + 1)) + ' ' + (base + idx.getX(i + 2)));
+      }
+    }
+    base += pos.count;
+    meshes++;
   }
   dl(URL.createObjectURL(new Blob([L.join('\n') + '\n'], { type: 'text/plain' })), 'airink-' + stamp() + '.obj');
   if (meshes) toast('اتحفظ: ' + meshes + ' مجسم' + (lines ? ' و' + lines + ' خط' : '') + ' في ملف OBJ.', 2500);
@@ -905,11 +951,144 @@ showCaps();
 applyView();
 
 /* خطاف تشخيص بسيط (مش مستخدم في الاستخدام العادي) */
+
+
+/* =================================================================== */
+/*  أشكال بمقاس حقيقي (مليمتر)                                          */
+/* =================================================================== */
+const shapesGroup = new THREE.Group();
+ink.add(shapesGroup);
+
+function shapeGeometry(kind, d) {
+  const m = (v) => Math.max(0.005, v / 1000);          // mm -> metres, 1:1
+  const x = m(d.x), y = m(d.y), z = m(d.z);
+  if (kind === 'sphere') return new THREE.SphereGeometry(x / 2, 40, 28);
+  if (kind === 'cylinder') return new THREE.CylinderGeometry(x / 2, x / 2, y, 40);
+  if (kind === 'box') return new THREE.BoxGeometry(x, y, z);
+  return new THREE.BoxGeometry(x, x, x);               // cube
+}
+
+function spawnShape() {
+  const kind = S.shapeKind;
+  const d = kind === 'cube' ? { x: S.dims.x, y: S.dims.x, z: S.dims.x } : { ...S.dims };
+  const geo = shapeGeometry(kind, d);
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x7fd4ff, emissive: 0x123a4d, metalness: 0.1, roughness: 0.5,
+    transparent: true, opacity: 0.62, side: THREE.DoubleSide,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  const edges = new THREE.LineSegments(
+    new THREE.EdgesGeometry(geo, 25),
+    new THREE.LineBasicMaterial({ color: 0xdff3ff, transparent: true, opacity: 0.9 }),
+  );
+  mesh.frustumCulled = false; edges.frustumCulled = false;
+
+  // المكان: نقطة الإيد لو متتبعة، وإلا قدام الكاميرا على متر
+  let p;
+  if (S.lastHand) p = camToModel(S.lastHand, new THREE.Vector3());
+  else p = camToModel(rayPoint(new THREE.Vector2(0, -0.42), 1.0), new THREE.Vector3());
+  mesh.position.copy(p);
+  edges.position.copy(p);
+
+  shapesGroup.add(mesh); shapesGroup.add(edges);
+  const item = { kind, dims: d, mesh, edges };
+  S.shapes.push(item);
+  S.held = item;
+  el.shapeInfo.classList.add('on');
+  document.body.dataset.shapesloaded = '1';
+  el.shapeStatus.textContent = 'الشكل اتحط — حرّكه بإيدك، و«ثبّت» يسّيبه في مكانه.';
+  updateShapeInfo();
+  updateStatus();
+  return item;
+}
+
+function dropShape() {
+  if (!S.held) { el.shapeStatus.textContent = 'مفيش شكل متحرر دلوقتي.'; return; }
+  S.held = null;
+  el.shapeStatus.textContent = 'اتثبّت. «حطّ الشكل» يضيف واحد جديد.';
+  updateStatus();
+}
+
+function undoShape() {
+  const it = S.shapes.pop();
+  if (!it) { el.shapeStatus.textContent = 'مفيش أشكال.'; return; }
+  shapesGroup.remove(it.mesh); shapesGroup.remove(it.edges);
+  it.mesh.geometry.dispose(); it.mesh.material.dispose();
+  it.edges.geometry.dispose(); it.edges.material.dispose();
+  if (S.held === it) S.held = null;
+  updateShapeInfo();
+  updateStatus();
+}
+
+function clearShapes() {
+  while (S.shapes.length) undoShape();
+  el.shapeStatus.textContent = 'اتمسحوا كلهم.';
+}
+
+function updateShapeInfo() {
+  if (!S.shapes.length) { el.shapeInfo.classList.remove('on'); return; }
+  el.shapeInfo.classList.add('on');
+  const it = S.held || S.shapes[S.shapes.length - 1];
+  const d = it.dims;
+  const name = { cube: 'مكعب', box: 'صندوق', sphere: 'كرة', cylinder: 'أسطوانة' }[it.kind] || it.kind;
+  const sizeTxt = it.kind === 'sphere'
+    ? ('قطر ' + d.x.toFixed(0) + ' مم')
+    : (d.x.toFixed(0) + ' × ' + d.y.toFixed(0) + ' × ' + d.z.toFixed(0) + ' مم');
+  el.shapeInfo.innerHTML = '<b>' + name + ' — ' + sizeTxt + '</b><br><span style="color:#8fb8a8;font-size:11.5px">'
+    + S.shapes.length + ' شكل في المشهد · ' + (S.held ? 'الشكل الأخير في إيدك' : 'كله ثابت') + '</span>';
+}
+
+function syncDimLabels() {
+  el.valX.textContent = S.dims.x; el.valY.textContent = S.dims.y; el.valZ.textContent = S.dims.z;
+  const k = S.shapeKind;
+  el.lblX.firstChild.textContent = (k === 'sphere' || k === 'cylinder') ? 'القطر ' : 'المقاس ';
+  el.lblY.firstChild.textContent = 'الارتفاع ';
+  el.lblX.style.display = 'flex';
+  el.lblY.style.display = (k === 'cube' || k === 'sphere') ? 'none' : 'flex';
+  el.lblZ.style.display = (k === 'box') ? 'flex' : 'none';
+}
+
+[...el.kindRow.children].forEach((b) => {
+  b.addEventListener('click', () => {
+    [...el.kindRow.children].forEach((x) => x.classList.remove('on'));
+    b.classList.add('on');
+    S.shapeKind = b.dataset.kind;
+    syncDimLabels();
+  });
+});
+el.dimX.addEventListener('input', () => { S.dims.x = Number(el.dimX.value); if (S.shapeKind === 'cube') { S.dims.y = S.dims.x; S.dims.z = S.dims.x; } syncDimLabels(); });
+el.dimY.addEventListener('input', () => { S.dims.y = Number(el.dimY.value); syncDimLabels(); });
+el.dimZ.addEventListener('input', () => { S.dims.z = Number(el.dimZ.value); syncDimLabels(); });
+
+el.addShape.addEventListener('click', spawnShape);
+el.dropShape.addEventListener('click', dropShape);
+el.undoShape.addEventListener('click', undoShape);
+el.clearShapes.addEventListener('click', clearShapes);
+el.objShapes.addEventListener('click', saveOBJ);
+el.shapesBtn.addEventListener('click', () => {
+  setMode('shapes');
+  if (!S.shapes.length) delete document.body.dataset.shapesloaded;
+  syncDimLabels();
+  updateShapeInfo();
+  el.shapeStatus.textContent = 'اختار الشكل والمقاس، وبعدين «حطّ الشكل».';
+});
+el.shapesBack.addEventListener('click', () => setMode('intro'));
+el.editDims.addEventListener('click', () => {
+  const on = document.body.dataset.shapesedit === '1';
+  document.body.dataset.shapesedit = on ? '0' : '1';
+  el.editDims.textContent = on ? 'المقاسات والشكل' : 'إخفاء المقاسات';
+});
+
+syncDimLabels();
+
 window.__airink = {
   S,
   processLandmarks: (lms) => processHand({ landmarks: [lms] }),
   stopPump: () => { pumping = false; },
   trackerCount: () => trackerCreated,
+  spawnShape: () => spawnShape(),
+  shapesState: () => S.shapes.map((x) => ({ kind: x.kind, dims: x.dims, pos: [x.mesh.position.x, x.mesh.position.y, x.mesh.position.z], held: x === S.held })),
+  setDims: (x, y, z) => { S.dims.x = x; S.dims.y = y; S.dims.z = z; syncDimLabels(); },
   hasTracker: () => !!landmarker,
   loadGen: () => loadGen,
   hasLandmarker: () => !!landmarker,

@@ -118,6 +118,35 @@
   body[data-cadloaded="1"] #cad h1{font-size:17px;margin:0 0 2px}
   body[data-cadloaded="1"] #pickLbl,body[data-cadloaded="1"] #sampleBtn{min-height:40px;font-size:13px;padding:8px}
   body[data-cadloaded="1"] #cadStatus{font-size:11.5px}
+
+  /* شاشة الأشكال */
+  #shapes{position:absolute;inset:0;overflow-y:auto;pointer-events:auto;display:none;
+    align-items:flex-start;justify-content:center;
+    padding:calc(env(safe-area-inset-top,0px) + 22px) 16px calc(env(safe-area-inset-bottom,0px) + 22px);
+    background:radial-gradient(120% 90% at 50% 0%,#132030 0%,#080c11 62%)}
+  body[data-mode="shapes"] #shapes{display:flex}
+  body[data-mode="shapes"] #bar{display:none}
+  body[data-mode="shapes"] #hint{display:block}
+  #shapes .card{gap:10px}
+  .shapeRow{display:flex;gap:6px}
+  .shapeRow button{flex:1;min-height:46px;font-size:13px;padding:8px 4px;flex-direction:column;gap:2px;
+    background:rgba(255,255,255,.08);color:var(--ink);border:1px solid var(--line);font-weight:600}
+  .shapeRow button.on{background:rgba(57,224,166,.22);border-color:rgba(57,224,166,.6);color:#b9ffe6}
+  .dimsRow{display:flex;gap:10px}
+  .dimsRow label{flex:1;display:flex;flex-direction:column;gap:2px;font-size:10.5px;color:#9fb2c2}
+  .dimsRow label span{color:#eaf2f8;font-weight:700;font-variant-numeric:tabular-nums}
+  #shapeInfo{display:none;font-size:12.5px;color:#bfe9d8;background:rgba(57,224,166,.1);
+    border:1px solid rgba(57,224,166,.35);border-radius:12px;padding:9px 12px;line-height:1.6}
+  #shapeInfo.on{display:block}
+  body[data-shapesloaded="1"] #shapes{background:transparent;pointer-events:none;justify-content:flex-start}
+  body[data-shapesloaded="1"] #shapes .card{pointer-events:auto;background:rgba(9,14,20,.92);
+    border:1px solid var(--line);border-radius:16px;padding:11px;backdrop-filter:blur(10px);gap:8px}
+  body[data-shapesloaded="1"] #shapes .lead,body[data-shapesloaded="1"] #shapes .fine{display:none}
+  body[data-shapesloaded="1"] #shapes h1{font-size:17px;margin:0 0 2px}
+  body[data-shapesloaded="1"] #kindRow,body[data-shapesloaded="1"] .dimsRow,body[data-shapesloaded="1"] #shapeStatus{display:none}
+  body[data-shapesloaded="1"][data-shapesedit="1"] #kindRow,body[data-shapesloaded="1"][data-shapesedit="1"] .dimsRow{display:flex}
+  #editDims{display:none}
+  body[data-shapesloaded="1"] #editDims{display:flex}
   #dims b{color:#fff;font-variant-numeric:tabular-nums}
   #dims .u{color:#8fb8a8;font-size:11.5px}
 </style>
@@ -148,6 +177,7 @@
       <div id="boot"><span class="spin"></span><span id="bootText">بحمّل تتبع الإيد…</span></div>
       <button id="startBtn">ابدأ الرسم</button>
       <button id="touchBtn" class="alt">ارسم باللمس <small>(لو تتبع الإيد مش شغّال)</small></button>
+      <button id="shapesBtn" class="alt">أشكال بمقاس حقيقي <small>(مكعب وكورة بمليمتر)</small></button>
       <button id="cadBtn" class="alt">افتح ملف STEP <small>(CAD بمقاسه الحقيقي)</small></button>
       <ul class="tips">
         <li>ارسم بصباعك السبابة في الهوا. افتح كفك أو شيل إيدك بره الكادر عشان توقف الرسمة.</li>
@@ -159,6 +189,37 @@
         كل حاجة بتشتغل جوه المتصفح على تليفونك: الفيديو مش بيترفع ولا بيتبعت لأي سيرفر،
         ومفيش تسجيل ولا حساب ولا فلوس.
       </p>
+    </div>
+  </div>
+
+  <div id="shapes">
+    <div class="card">
+      <h1>أشكال <span>بمليمتر</span></h1>
+      <p class="lead">اختار شكل، حدّد مقاسه بالمليمتر، وبعدين حرّكه بإيدك في الهوا وثبّته.</p>
+      <div class="shapeRow" id="kindRow">
+        <button data-kind="cube" class="on">مكعب</button>
+        <button data-kind="box">صندوق</button>
+        <button data-kind="sphere">كرة</button>
+        <button data-kind="cylinder">أسطوانة</button>
+      </div>
+      <div class="dimsRow">
+        <label id="lblX">العرض <span id="valX">100</span> مم<input id="dimX" type="range" min="5" max="600" value="100"></label>
+        <label id="lblY">الارتفاع <span id="valY">100</span> مم<input id="dimY" type="range" min="5" max="600" value="100"></label>
+        <label id="lblZ">العمق <span id="valZ">100</span> مم<input id="dimZ" type="range" min="5" max="600" value="100"></label>
+      </div>
+      <div id="shapeInfo"></div>
+      <button id="addShape">حطّ الشكل في الهوا</button>
+      <button id="dropShape" class="alt">ثبّت الشكل</button>
+      <button id="editDims" class="alt">المقاسات والشكل</button>
+      <div class="shapeRow">
+        <button id="undoShape">امسح الأخير</button>
+        <button id="clearShapes">امسح الكل</button>
+        <button id="objShapes">حفظ 3D</button>
+      </div>
+      <div id="shapeStatus" style="font-size:12.5px;color:#9fb2c2;line-height:1.7"></div>
+      <button id="shapesBack" class="alt">رجوع</button>
+      <p class="fine">المقاسات بالمليمتر الحقيقي: ١٠٠ مم = ٠.١ متر في المشهد. الشكل الجديد بيتحط قدامك
+        على بعد متر تقريبًا، ولو إيدك متتبعة بيتحرك معاها.</p>
     </div>
   </div>
 
