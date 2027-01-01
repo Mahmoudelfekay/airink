@@ -20,7 +20,7 @@ const el = {
   shapeInfo: $('#shapeInfo'), addShape: $('#addShape'), dropShape: $('#dropShape'),
   undoShape: $('#undoShape'), clearShapes: $('#clearShapes'), objShapes: $('#objShapes'),
   shapeStatus: $('#shapeStatus'), shapesBack: $('#shapesBack'), editDims: $('#editDims'),
-  cadArBtn: $('#cadArBtn'), arNote: $('#arNote'), arBar: $('#arBar'), arMsg: $('#arMsg'),
+  cadArBtn: $('#cadArBtn'), cadQlBtn: $('#cadQlBtn'), arNote: $('#arNote'), arBar: $('#arBar'), arMsg: $('#arMsg'),
   arMeasure: $('#arMeasure'), arClear: $('#arClear'), arExit: $('#arExit'),
   cadBtn: $('#cadBtn'), cadScreen: $('#cad'), stepFile: $('#stepFile'), dims: $('#dims'),
   lockBtn: $('#lockBtn'), cadStatus: $('#cadStatus'), sampleBtn: $('#sampleBtn'), cadArBtn: $('#cadArBtn'), cadBack: $('#cadBack'),
@@ -1122,6 +1122,7 @@ async function checkAR() {
     el.arNote.style.display = 'none';
   } else {
     el.cadArBtn.style.display = 'none';
+    el.cadQlBtn.style.display = 'flex';
     el.arNote.style.display = 'block';
     el.arNote.textContent = 'الـAR مش مدعوم على المتصفح ده. الآيفون (Safari) ماعندهوش WebXR، '
       + 'فاللي متاح هنا هو العرض بمقاسه بالمليمتر على الشاشة، مش وضعه في المكان الحقيقي. '
@@ -1279,6 +1280,73 @@ else {
     + 'على أندرويد (Chrome) الـAR بيشتغل.';
 }
 
+
+
+/* =================================================================== */
+/*  آيفون: تصدير USDZ وفتحه في AR Quick Look                            */
+/* =================================================================== */
+async function buildUSDZ() {
+  if (!cadModel) throw new Error('no-model');
+  const { USDZExporter } = await import('./vendor/USDZExporter.js');
+  cadGroup.updateMatrixWorld(true);
+  const root = new THREE.Group();
+  cadGroup.traverse((o) => {
+    if (!o.isMesh || !o.geometry) return;
+    const g = o.geometry.clone();
+    g.applyMatrix4(o.matrixWorld);       // نخبز التحويل: الناتج بالمتر، 1:1
+    const mesh = new THREE.Mesh(g, o.material);
+    mesh.matrixAutoUpdate = false;
+    root.add(mesh);
+  });
+  const exporter = new USDZExporter();
+  const data = await exporter.parseAsync(root, { quickLookCompatible: true });
+  return data;   // ArrayBuffer
+}
+
+let usdzUrl = null;
+let usdzBusy = false;
+
+/* نجهّز الـUSDZ في الخلفية أول ما الملف يتحمّل، عشان الضغط على الزرار
+   يفتح Quick Look بشكل متزامن — iOS بيرفض فتح AR لو الضغطة اتأخرت. */
+async function prepareUSDZ() {
+  if (!cadModel || usdzBusy) return;
+  usdzBusy = true;
+  try {
+    if (usdzUrl) { URL.revokeObjectURL(usdzUrl); usdzUrl = null; }
+    const data = await buildUSDZ();
+    usdzUrl = URL.createObjectURL(new Blob([data], { type: 'model/vnd.usdz+zip' }));
+    el.cadQlBtn.disabled = false;
+    el.cadQlBtn.textContent = 'افتح في AR (آيفون) — USDZ';
+  } catch (e) {
+    console.error('usdz', e);
+    el.cadQlBtn.textContent = 'USDZ مش جاهز — دوس تاني';
+  } finally {
+    usdzBusy = false;
+  }
+}
+
+function openQuickLook() {
+  if (!cadModel) { el.cadStatus.textContent = 'ارفع ملف STEP الأول.'; return; }
+  if (!usdzUrl) {
+    el.cadStatus.textContent = 'لسه بيجهّز USDZ… استنى ثانية ودوس تاني.';
+    prepareUSDZ();
+    return;
+  }
+  const a = document.createElement('a');
+  a.rel = 'ar';                                  // مطلوب لـ Quick Look
+  a.href = usdzUrl;
+  const img = document.createElement('img');
+  img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  a.appendChild(img);
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();                                     // متزامن مع الضغط
+  setTimeout(() => a.remove(), 2000);
+  el.cadStatus.textContent = 'لو Quick Look مافتحش، دوس تاني — أو جرّب Safari.';
+}
+
+el.cadQlBtn.addEventListener('click', openQuickLook);
+
 window.__airink = {
   S,
   processLandmarks: (lms) => processHand({ landmarks: [lms] }),
@@ -1410,6 +1478,9 @@ async function loadStepBuffer(buf, label) {
     el.dims.classList.add('on');
     document.body.dataset.cadloaded = '1';
     el.cadStatus.textContent = 'تم — ' + label;
+    el.cadQlBtn.disabled = true;
+    el.cadQlBtn.textContent = 'بجهّز USDZ…';
+    prepareUSDZ();
     const c = box.getCenter(new THREE.Vector3());
     cadView.target.copy(c);
     const fit = (size.length() * 0.5) / Math.tan(THREE.MathUtils.degToRad(cadCam.fov / 2));
@@ -1499,6 +1570,14 @@ window.addEventListener('resize', () => { if (S.mode === 'cad') resizeCadCam(); 
 window.__cad = {
   cadScene, cadCam, cadGroup, cadView, loadStepBuffer,
   get cadModel() { return cadModel; },
+  usdzReady: () => !!usdzUrl,
+  usdzBase64: async () => {
+    const buf = await buildUSDZ();
+    let bin = '';
+    const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  },
   rawSize: () => {
     if (!cadModel) return null;
     const r = cadModel.rawBox.getSize(new THREE.Vector3());
